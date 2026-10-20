@@ -204,17 +204,25 @@ export const FeedsMonitor: React.FC<FeedsMonitorProps> = ({
                   </div>
 
                   <div className="text-right font-mono">
-                    <div className="text-xs font-bold text-slate-100">
-                      ${item.price.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                    </div>
-                    <div
-                      className={`text-[11px] flex items-center justify-end gap-0.5 ${
-                        item.change24h >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {item.change24h >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
-                      {item.change24h > 0 ? '+' : ''}{item.change24h}%
-                    </div>
+                    {item.price !== null ? (
+                      <>
+                        <div className="text-xs font-bold text-slate-100">
+                          ${item.price.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </div>
+                        {item.change24h !== null && (
+                          <div
+                            className={`text-[11px] flex items-center justify-end gap-0.5 ${
+                              item.change24h >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {item.change24h >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                            {item.change24h > 0 ? '+' : ''}{item.change24h}%
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-[11px] font-semibold text-amber-400">UNAVAILABLE</div>
+                    )}
                   </div>
                 </div>
               ))}

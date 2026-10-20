@@ -16,6 +16,8 @@ import {
   resetTradingDesk,
   PRESET_SCENARIOS,
 } from './src/server/tradingEngine';
+import { fetchDexscreenerQuotes } from './src/server/marketdata/dexscreener';
+import type { FinanceFeedItem } from './src/types/triunity';
 
 dotenv.config();
 
@@ -84,21 +86,65 @@ let l3Facts: L3Fact[] = [
 
 // 5 External Continuous Feeds
 export interface FeedState {
-  finance: Array<{ symbol: string; price: number; change24h: number; volume: string; status: string }>;
+  finance: FinanceFeedItem[];
   news: Array<{ id: string; headline: string; region: string; sector: string; impact: 'High' | 'Medium' | 'Low'; time: string }>;
   sports: Array<{ id: string; event: string; score: string; prediction: string; momentum: string; status: string }>;
   academic: Array<{ id: string; title: string; field: string; arxiv: string; keyFinding: string }>;
   shopping: Array<{ id: string; item: string; amazonPrice: number; bestBuyPrice: number; bhPrice: number; sentiment: string; valueScore: number }>;
 }
 
+// D2 fixed: finance quotes are sourced live from DexScreener (wrapped-asset
+// pairs on Solana) or reported as explicitly unavailable. No price is ever
+// seeded, ticked, or invented server-side. Instruments with no verified live
+// source (equities, yields) carry price: null + unavailable: true.
+const FINANCE_QUOTE_MINTS: Record<string, string> = {
+  'BTC/USD': '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh', // WBTC (Solana)
+  'ETH/USD': '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs', // Wormhole ETH (Solana)
+};
+const FINANCE_SYMBOLS = ['BTC/USD', 'ETH/USD', 'SPY', 'NVDA', '10Y-YIELD'];
+
+function unavailableFinanceItem(symbol: string, status: string): FinanceFeedItem {
+  return { symbol, price: null, change24h: null, volume: '—', status, unavailable: true };
+}
+
+function formatUsdVolume(v: number | null): string {
+  if (v === null) return '—';
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(1)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+  return `$${Math.round(v).toLocaleString()}`;
+}
+
+async function refreshFinanceFeeds(): Promise<void> {
+  try {
+    const quotes = await fetchDexscreenerQuotes(Object.values(FINANCE_QUOTE_MINTS));
+    activeFeeds.finance = FINANCE_SYMBOLS.map((symbol) => {
+      const mint = FINANCE_QUOTE_MINTS[symbol];
+      if (!mint) {
+        return unavailableFinanceItem(symbol, 'Unavailable — no verified live source configured');
+      }
+      const record = quotes.get(mint);
+      const pool = record?.data?.pool ?? null;
+      if (!record || record.data === null || !pool || pool.priceUsd === null) {
+        return unavailableFinanceItem(symbol, 'Unavailable — live quote fetch failed');
+      }
+      const change = pool.priceChangeH24;
+      return {
+        symbol,
+        price: pool.priceUsd,
+        change24h: change,
+        volume: formatUsdVolume(pool.volumeH24),
+        status: `Live · DexScreener (${symbol === 'BTC/USD' ? 'WBTC' : 'wrapped ETH'} on Solana)${change === null ? '' : change >= 0 ? ' · advancing 24h' : ' · declining 24h'}`,
+        source: 'dexscreener',
+        asOf: new Date(record.fetchedAt).toISOString(),
+      } as FinanceFeedItem;
+    });
+  } catch (err: any) {
+    console.warn('Finance feed refresh failed:', err?.message || err);
+  }
+}
+
 let activeFeeds: FeedState = {
-  finance: [
-    { symbol: 'BTC/USD', price: 92450.00, change24h: 3.42, volume: '$42.1B', status: 'Bullish Continuation' },
-    { symbol: 'ETH/USD', price: 3410.50, change24h: -0.85, volume: '$18.4B', status: 'Consolidation' },
-    { symbol: 'SPY', price: 592.80, change24h: 0.45, volume: '$68.2B', status: 'All-Time Range' },
-    { symbol: 'NVDA', price: 148.20, change24h: 2.15, volume: '$31.5B', status: 'Momentum Breakout' },
-    { symbol: '10Y-YIELD', price: 4.38, change24h: 0.04, volume: 'Treasury', status: 'Elevated' },
-  ],
+  finance: FINANCE_SYMBOLS.map((s) => unavailableFinanceItem(s, 'Unavailable — awaiting first live quote fetch')),
   news: [
     { id: 'n-1', headline: 'Global Semiconductor Alliance Announces Next-Gen Optical Interconnect Standard', region: 'Global', sector: 'Hardware/Tech', impact: 'High', time: '12m ago' },
     { id: 'n-2', headline: 'Central Banks Formalize Cross-Border Instant Liquidity Rail Architecture', region: 'Europe/Americas', sector: 'Macroeconomics', impact: 'High', time: '28m ago' },
@@ -121,14 +167,10 @@ let activeFeeds: FeedState = {
   ],
 };
 
-// Periodic tick simulation to give live continuous stream dynamics
-setInterval(() => {
-  // Tick finance slightly
-  const btcDelta = (Math.random() - 0.48) * 120;
-  const nvdaDelta = (Math.random() - 0.47) * 0.8;
-  activeFeeds.finance[0].price = Math.round((activeFeeds.finance[0].price + btcDelta) * 100) / 100;
-  activeFeeds.finance[3].price = Math.round((activeFeeds.finance[3].price + nvdaDelta) * 100) / 100;
-}, 4000);
+// Live finance quotes refresh (DexScreener). No simulated ticking: between
+// refreshes the last verified quote stands, stamped with its `asOf` time.
+refreshFinanceFeeds();
+setInterval(refreshFinanceFeeds, 30000);
 
 // API Endpoints
 app.get('/api/health', (req: Request, res: Response) => {
@@ -466,7 +508,7 @@ Behind the scenes, your backend runs the Triunity Intelligence Model:
 ${tokenAuditContext}
 
 BACKEND GROUNDING DATA (Reference ONLY if relevant to the conversation):
-- Live Finance: ${verticalFocusedData.financeMacro.map(f => `${f.symbol} $${f.price} (${f.change24h > 0 ? '+' : ''}${f.change24h}%)`).join(', ')}
+- Live Finance: ${verticalFocusedData.financeMacro.map(f => f.price !== null ? `${f.symbol} $${f.price} (${f.change24h !== null && f.change24h > 0 ? '+' : ''}${f.change24h ?? '—'}%)` : `${f.symbol} price unavailable`).join(', ')}
 - Live News: ${verticalFocusedData.newsMacro.map(n => n.headline).join(' | ')}
 - Academic: ${verticalFocusedData.academicJournals.map(a => `${a.title} (${a.arxiv})`).join(' | ')}
 - Shopping Deals: ${horizontalFocusedData.shoppingLateral.map(s => `${s.item}: Amazon $${s.amazonPrice}, Best Buy $${s.bestBuyPrice}, B&H $${s.bhPrice}`).join(' | ')}
@@ -645,12 +687,13 @@ You can paste any Solana CA to run an immediate 14-check audit, scan fresh DexSc
   // 2. Finance, Crypto, Stocks, Macro inquiry
   if (/(bitcoin|btc|eth|crypto|market|stock|nvda|spy|yield|treasury|fed|finance|inflation|rate)/i.test(pLower)) {
     const btc = vertical.financeMacro[0];
-    const nvda = vertical.financeMacro[3] || { price: 148.2, change24h: 2.15 };
-    const yield10y = vertical.financeMacro[4] || { price: 4.38 };
+    const btcText = btc && btc.price !== null
+      ? `Bitcoin (via the wrapped-BTC market on Solana) is trading around **$${btc.price.toLocaleString()}**${btc.change24h !== null ? ` (${btc.change24h > 0 ? '+' : ''}${btc.change24h}% on the day, DexScreener)` : ''}.`
+      : 'I do not have a verified live Bitcoin quote right now — the quote feed is unavailable, and I will not guess a price.';
 
-    return `Bitcoin is holding up quite strongly right now, trading around **$${btc?.price.toLocaleString() ?? '92,450'}** (${btc?.change24h > 0 ? '+' : ''}${btc?.change24h ?? 3.4}% on the day). Momentum remains positive as institutional flows keep pace.
+    return `${btcText}
 
-In tech equities, NVDA is sitting at **$${nvda.price}** (+${nvda.change24h}%), continuing its breakout run alongside the broader semiconductor index. On the macro side, 10-Year Treasury yields are lingering around **${yield10y.price}%**, keeping borrowing costs firm.
+For NVDA, SPY and Treasury yields I have no verified live source connected in this workspace, so I can't quote honest numbers for them here.
 
 Are you watching for a particular price breakout or tracking a specific portfolio sector?`;
   }
@@ -703,7 +746,7 @@ Is this related to an architecture or algorithm you're currently exploring?`;
   // 7. General natural conversational synthesis
   return `That's an interesting question. Looking at it through both a practical and analytical lens:
 
-There is a lot of movement happening right now—on the macro front, Bitcoin is holding around $${vertical.financeMacro[0]?.price.toLocaleString() ?? '92,450'}, and tech innovation is accelerating with new optical interconnect standards announced today. 
+There is a lot of movement happening right now—on the macro front, Bitcoin is ${vertical.financeMacro[0]?.price != null ? `holding around $${vertical.financeMacro[0]!.price!.toLocaleString()}` : 'not quoted right now (live feed unavailable)'}, and tech innovation is accelerating with new optical interconnect standards announced today. 
 
 When you synthesize the empirical data with the bigger picture, the key is balancing immediate signals with long-term strategy. How are you thinking about approaching this, or is there a specific angle you want to drill into?`;
 }

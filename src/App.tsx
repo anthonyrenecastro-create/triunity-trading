@@ -376,15 +376,17 @@ export default function App() {
                   Live Feeds:
                 </span>
                 <span className="text-emerald-400 font-bold">
-                  BTC ${feeds.finance[0]?.price.toLocaleString()} ({feeds.finance[0]?.change24h > 0 ? '+' : ''}{feeds.finance[0]?.change24h}%)
+                  {feeds.finance[0]?.price != null
+                    ? `BTC $${feeds.finance[0]!.price!.toLocaleString()} (${feeds.finance[0]!.change24h != null && feeds.finance[0]!.change24h! > 0 ? '+' : ''}${feeds.finance[0]!.change24h ?? '—'}%)`
+                    : 'BTC —'}
                 </span>
                 <span className="text-slate-600 hidden sm:inline">•</span>
                 <span className="text-cyan-400 hidden sm:inline">
-                  NVDA ${feeds.finance[3]?.price.toLocaleString()}
+                  {feeds.finance[3]?.price != null ? `NVDA $${feeds.finance[3]!.price!.toLocaleString()}` : 'NVDA —'}
                 </span>
                 <span className="text-slate-600 hidden sm:inline">•</span>
                 <span className="text-amber-400 hidden sm:inline">
-                  10Y {feeds.finance[4]?.price}%
+                  {feeds.finance[4]?.price != null ? `10Y ${feeds.finance[4]!.price}%` : '10Y —'}
                 </span>
               </div>
 

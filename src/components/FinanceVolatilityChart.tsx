@@ -37,7 +37,7 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
 
   // Initialize or update tick history whenever activeAsset price changes
   useEffect(() => {
-    if (!activeAsset) return;
+    if (!activeAsset || activeAsset.price === null) return;
 
     const now = new Date();
     const timeStr = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}`;
@@ -76,6 +76,7 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
     setHistoryMap((prev) => {
       const updated = { ...prev };
       financeFeeds.forEach((feed) => {
+        if (feed.price === null) return;
         if (!updated[feed.symbol] || updated[feed.symbol].length < 10) {
           const ticks: VolatilityTick[] = [];
           const now = Date.now();
@@ -171,14 +172,18 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
           <div className="bg-slate-950/80 border border-slate-800 p-2.5 rounded-lg">
             <span className="text-slate-500 text-[10px] block">Live Price ({activeAsset?.symbol})</span>
             <span className="text-slate-100 font-bold text-sm">
-              ${activeAsset?.price.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              {activeAsset?.price != null
+                ? `$${activeAsset.price.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+                : 'UNAVAILABLE'}
             </span>
-            <span className={`text-[10px] flex items-center gap-0.5 mt-0.5 ${
-              (activeAsset?.change24h || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-            }`}>
-              {(activeAsset?.change24h || 0) >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
-              {activeAsset?.change24h}% (24h)
-            </span>
+            {activeAsset?.change24h != null && (
+              <span className={`text-[10px] flex items-center gap-0.5 mt-0.5 ${
+                activeAsset.change24h >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}>
+                {activeAsset.change24h >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                {activeAsset.change24h}% (24h)
+              </span>
+            )}
           </div>
 
           <div className="bg-slate-950/80 border border-cyan-900/40 p-2.5 rounded-lg">

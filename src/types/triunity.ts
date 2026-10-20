@@ -15,10 +15,17 @@ export interface ParabolaParams {
 
 export interface FinanceFeedItem {
   symbol: string;
-  price: number;
-  change24h: number;
+  /** Null when no verified live source exists for this instrument — the UI
+   *  must render an explicit unavailable state, never a placeholder number. */
+  price: number | null;
+  change24h: number | null;
   volume: string;
   status: string;
+  /** Provenance for live quotes, e.g. 'dexscreener'. */
+  source?: string;
+  /** ISO timestamp of the quote when sourced live. */
+  asOf?: string;
+  unavailable?: boolean;
 }
 
 export interface NewsFeedItem {
@@ -176,7 +183,15 @@ export interface CheckStepDetail {
   threshold: string | number | boolean;
   reason?: string;
   critical?: boolean;
+  /** Standardized verification status (Phase 2). `passed` stays for dashboard
+   *  compatibility: passed === (status === 'PASS') when status is present. */
+  status?: 'PASS' | 'FAIL' | 'UNKNOWN' | 'ERROR';
+  reasonCode?: string;
+  /** Supporting evidence observed for this check (never invented). */
+  evidence?: Record<string, unknown>;
 }
+
+import type { VerificationReport } from '../server/verification/types';
 
 export interface TokenAuditResult {
   mint: string;
@@ -186,6 +201,12 @@ export interface TokenAuditResult {
   verdict: 'BUY' | 'SKIP';
   confidence: number;
   reason: string;
+  /** Standardized Phase 2 verification report (checks 1–14 with
+   *  PASS/FAIL/UNKNOWN/ERROR + reason codes). Additive; `verdict` above stays
+   *  the dashboard-facing BUY/SKIP summary. */
+  verification?: VerificationReport;
+  /** True when the result was produced from a preset synthetic fixture. */
+  synthetic?: boolean;
   why?: string;
   x_read?: string;
   main_risk?: string;
@@ -228,6 +249,12 @@ export interface OpenPosition {
   unrealizedUsd: number;
   trailingArmed: boolean;
   hoursOpen: number;
+  /** True when the last live price refresh failed — price/P&L are frozen at
+   *  the last verified values and exit rules are not evaluated. */
+  priceStale?: boolean;
+  /** ms epoch of the last successful live price observation. */
+  lastPriceAt?: number;
+  priceSource?: string;
 }
 
 export interface TradeRecord {
@@ -248,6 +275,9 @@ export interface CheckLogItem {
   verdict: 'BUY' | 'SKIP';
   confidence: number;
   reason: string;
+  /** Synthetic-fixture results are logged for visibility but excluded from
+   *  evening-report statistics. */
+  synthetic?: boolean;
 }
 
 export interface EveningReport {
