@@ -1,0 +1,7 @@
+{
+  "name": "Triunity Intelligence Model",
+  "description": "Next-generation cognitive architecture chatbot powered by Euler's Identity Governor, Dual Parabolic Data Focus, ChatSorter 3-tier memory, and Gemini Synthesis Engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
