@@ -35,7 +35,12 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
 
   const activeAsset = financeFeeds.find((f) => f.symbol === selectedSymbol) || financeFeeds[0];
 
-  // Initialize or update tick history whenever activeAsset price changes
+  // Append one tick per OBSERVED live price. History is accumulated from
+  // real polls only: there is deliberately NO seeded baseline series (the
+  // previous build fabricated ticks around the live price, which made an
+  // invented history indistinguishable from observed data). Volatility is
+  // derived from the observed poll-to-poll change alone — an unchanged price
+  // honestly reads as zero instantaneous volatility.
   useEffect(() => {
     if (!activeAsset || activeAsset.price === null) return;
 
@@ -47,10 +52,11 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
       const lastPrice = existing[existing.length - 1]?.price ?? activeAsset.price;
       const pctChange = lastPrice !== 0 ? ((activeAsset.price - lastPrice) / lastPrice) * 100 : 0;
 
-      // Calculate instantaneous volatility metric
-      const rawVol = Math.abs(pctChange) * 12 + (Math.random() * 2.5 + 4.5);
+      // Instantaneous volatility from the observed change only (x12 display
+      // scaling, as before — but no random floor is added).
+      const rawVol = Math.abs(pctChange) * 12;
       const roundedVol = Math.round(rawVol * 100) / 100;
-      
+
       // Euler dampened volatility: Real axis cos(theta) modulation
       const eulerDampened = Math.round(roundedVol * Math.abs(eulerState.cosTheta) * 100) / 100;
 
@@ -71,39 +77,6 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
     });
   }, [activeAsset?.price, activeAsset?.symbol, eulerState.cosTheta]);
 
-  // Seed baseline history for smooth initial chart rendering if empty
-  useEffect(() => {
-    setHistoryMap((prev) => {
-      const updated = { ...prev };
-      financeFeeds.forEach((feed) => {
-        if (feed.price === null) return;
-        if (!updated[feed.symbol] || updated[feed.symbol].length < 10) {
-          const ticks: VolatilityTick[] = [];
-          const now = Date.now();
-          const basePrice = feed.price;
-          for (let i = 12; i >= 0; i--) {
-            const t = new Date(now - i * 4000);
-            const timeStr = `${t.getHours().toString().padStart(2, '0')}:${t.getMinutes().toString().padStart(2, '0')}:${t.getSeconds().toString().padStart(2, '0')}`;
-            const randomVariance = (Math.sin(i * 0.8) * 0.006 + (Math.random() - 0.5) * 0.003);
-            const price = Math.round((basePrice * (1 + randomVariance)) * 100) / 100;
-            const vol = Math.round((4.8 + Math.abs(Math.sin(i * 0.9)) * 5.2) * 100) / 100;
-            const eulerDamp = Math.round(vol * Math.abs(eulerState.cosTheta) * 100) / 100;
-
-            ticks.push({
-              time: timeStr,
-              price,
-              volatility: vol,
-              eulerDampened: eulerDamp,
-              deltaPct: Math.round(randomVariance * 100 * 100) / 100,
-            });
-          }
-          updated[feed.symbol] = ticks;
-        }
-      });
-      return updated;
-    });
-  }, [financeFeeds, eulerState.cosTheta]);
-
   const currentHistory = historyMap[activeAsset?.symbol || 'BTC/USD'] || [];
 
   // Metrics computation
@@ -119,8 +92,8 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
   }, [currentHistory]);
 
   const latestTick = currentHistory[currentHistory.length - 1] || {
-    volatility: 5.2,
-    eulerDampened: 3.7,
+    volatility: 0,
+    eulerDampened: 0,
     price: activeAsset?.price || 0,
   };
 
@@ -218,7 +191,14 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
         </div>
 
         {/* Recharts Graphical Chart Area */}
-        <div className="bg-slate-950/90 rounded-xl border border-slate-800/80 p-3 h-64 w-full">
+        <div className="bg-slate-950/90 rounded-xl border border-slate-800/80 p-3 h-64 w-full relative">
+          {currentHistory.length < 2 && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center text-center px-6">
+              <p className="text-xs font-mono text-slate-500">
+                Collecting live observations… this chart plots only prices actually polled from the live feed — no seeded or synthetic history.
+              </p>
+            </div>
+          )}
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={currentHistory} margin={{ top: 10, right: 15, left: -20, bottom: 0 }}>
               <defs>
@@ -335,7 +315,7 @@ export const FinanceVolatilityChart: React.FC<FinanceVolatilityChartProps> = ({
         </div>
 
         <div className="text-slate-500">
-          Data Stream: Finance Feed • Ingestion Rate: ~4s ticks
+          Data Stream: Finance Feed • Observed polls only — no seeded history
         </div>
       </div>
     </div>

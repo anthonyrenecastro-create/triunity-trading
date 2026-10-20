@@ -1,50 +1,37 @@
-import { DeskConfig, TokenAuditResult, OpenPosition, TradeRecord, CheckLogItem, EveningReport, CheckStepDetail } from '../types/triunity';
+import { TokenAuditResult, OpenPosition, TradeRecord, CheckLogItem, EveningReport, CheckStepDetail } from '../types/triunity';
 import { errorRecord, type ProviderRecord } from './marketdata/types';
-import type { RugcheckTokenData } from './marketdata/rugcheck';
-import { fetchDexscreenerQuote, fetchLatestTokenProfiles, type DexPoolData, type DexscreenerTokenData } from './marketdata/dexscreener';
+import { fetchRugcheckReport, type RugcheckTokenData } from './marketdata/rugcheck';
+import { fetchDexscreenerQuote, fetchDexscreenerToken, fetchLatestTokenProfiles, type DexPoolData, type DexscreenerTokenData } from './marketdata/dexscreener';
 import {
   checkNotRugged, checkMintAuthority, checkFreezeAuthority, checkDangerFlags,
   checkRiskScore, checkLpLock, checkTop10, checkDevWallet, checkInsiders,
   checkPoolLiquidity, checkTicketShare, checkPoolAge, checkSellActivity,
   type VerificationContext,
 } from './verification/checks';
-import { fetchAndVerifyToken, verifyFromRecords } from './verification/verify';
 import type { CheckResult } from './verification/types';
+import {
+  defaultTradingConfig, mergeTradingConfig, type TradingConfig,
+} from './risk/config';
+import {
+  evaluateEntryGuards, riskStatus, setEmergencyStop, getEmergencyStop,
+  type DeskStateView,
+} from './risk/governor';
+import {
+  evaluatePositionExits, executeManualSell, entryCostsUsd, type ExitPositionState,
+} from './risk/exits';
+import { runPipeline } from './pipeline/pipeline';
+import { FixtureIntelligenceProvider, GeminiIntelligenceProvider } from './pipeline/providers';
 
-export const DEFAULT_DESK_CONFIG: DeskConfig = {
-  model: 'gemini-3.8-flash',
-  paper: true,
-  ticketUsd: 25,
-  maxOpen: 4,
-  maxEntriesPerDay: 6,
-  dailyLossHaltUsd: 50,
-  cooldownHours: 24,
-  minConfidence: 0.70,
-  facts: {
-    maxRiskScore: 40,
-    minLpLockedPct: 90,
-    maxTop10Pct: 30,
-    maxDevPct: 5,
-    maxInsiders: 0,
-    minLiquidityUsd: 30000,
-    maxTicketShare: 0.01,
-    minAgeMin: 30,
-    maxAgeHours: 72,
-  },
-  exit: {
-    stopPct: -35,
-    ladder: [
-      [100, 0.50],
-      [200, 0.25],
-    ],
-    trailPct: 30,
-    timeStopHours: 6,
-    timeStopMinPct: 20,
-    liqDropPct: 40,
-  },
-};
+// Phase 4: the desk config is the versioned TradingConfig (version + content
+// hash + risk-governor parameters). DEFAULT_DESK_CONFIG keeps its name for
+// existing consumers; it is the same object with its identity attached.
+export const DEFAULT_DESK_CONFIG: TradingConfig = defaultTradingConfig();
 
-let currentConfig: DeskConfig = { ...DEFAULT_DESK_CONFIG };
+let currentConfig: TradingConfig = defaultTradingConfig();
+
+function deskStateView(): DeskStateView {
+  return { positions: Object.values(bookPositions), trades: deskTrades, now: Date.now() };
+}
 
 // In-Memory Book State
 // Wave 1 (D3): the book starts EMPTY. The previous build pre-seeded demo
@@ -67,40 +54,27 @@ export function getTodayPnl(): number {
     .reduce((acc, t) => acc + (t.pnl || 0), 0);
 }
 
-// 01. LIMITS GUARD (book.py: guard)
+// 01. LIMITS GUARD (book.py: guard) — delegated to the Phase 4 risk
+// governor, which keeps the original guards (daily loss, already open, max
+// open, daily entries, cooldown) and adds the portfolio controls: emergency
+// stop, equity-relative daily-loss bound, consecutive-loss halt, stale-price
+// halt, and the max-exposure bound.
 export function checkLimits(mint: string): { blocked: boolean; reason?: string } {
-  const todayPnl = getTodayPnl();
-  if (todayPnl <= -currentConfig.dailyLossHaltUsd) {
-    return { blocked: true, reason: `halted_daily_loss: realized loss today ($${Math.abs(todayPnl).toFixed(2)}) hit halt limit ($${currentConfig.dailyLossHaltUsd})` };
-  }
-
-  if (bookPositions[mint]) {
-    return { blocked: true, reason: 'already_open: position currently active in desk book' };
-  }
-
-  if (Object.keys(bookPositions).length >= currentConfig.maxOpen) {
-    return { blocked: true, reason: `max_open: reached maximum open positions limit (${currentConfig.maxOpen} slots)` };
-  }
-
-  const day = new Date().toISOString().slice(0, 10);
-  const opensToday = deskTrades.filter((t) => t.action === 'open' && t.time.startsWith(day)).length;
-  if (opensToday >= currentConfig.maxEntriesPerDay) {
-    return { blocked: true, reason: `max_entries_today: exceeded max daily entries (${currentConfig.maxEntriesPerDay})` };
-  }
-
-  // Cooldown check (24h)
-  const cutoffMs = Date.now() - currentConfig.cooldownHours * 3600 * 1000;
-  const recentClose = deskTrades.some((t) => {
-    if (t.mint !== mint || t.action !== 'close') return false;
-    const tradeTime = new Date(t.time).getTime();
-    return tradeTime >= cutoffMs;
-  });
-  if (recentClose) {
-    return { blocked: true, reason: `cooldown: token exited within cooldown window (${currentConfig.cooldownHours}h)` };
-  }
-
-  return { blocked: false };
+  const result = evaluateEntryGuards(mint, deskStateView(), currentConfig);
+  return result.blocked ? { blocked: true, reason: result.reason } : { blocked: false };
 }
+
+/** Emergency stop control (Phase 4): blocks ALL new entries until cleared. */
+export function setDeskEmergencyStop(active: boolean, reason?: string): { active: boolean; reason: string | null; since: string | null } {
+  setEmergencyStop(active, reason);
+  const state = getEmergencyStop();
+  deskEvents.unshift(
+    state.active ? `EMERGENCY STOP ENGAGED: ${state.reason || 'no reason recorded'} — all new entries blocked` : 'Emergency stop cleared — entries re-enabled',
+  );
+  return state;
+}
+
+export { getEmergencyStop };
 
 // 02. FACTS RUG FILTER (rugcheck.py: report + fact_kill)
 export interface RawRugcheckData {
@@ -393,145 +367,6 @@ export const PRESET_SCENARIOS: Record<string, { token: RawRugcheckData; pool: Ra
   },
 };
 
-interface JudgeOutcome {
-  verdict: 'BUY' | 'SKIP';
-  confidence: number;
-  why: string;
-  x_read: string;
-  main_risk: string;
-  /** 'gemini' = live model call; 'fixture' = canned synthetic-scenario read;
-   *  'unavailable' = no model configured, social verification NOT performed. */
-  source: 'gemini' | 'fixture' | 'unavailable';
-}
-
-// 04. AI COGNITIVE JUDGE (check 14 stage; Gemini synthesis over VERIFIED evidence)
-// The judge only ever runs after deterministic checks 1–13 pass, and its output
-// can never override a deterministic rejection. Without an API key there is no
-// judge: live tokens get an explicit unavailable outcome instead of an invented
-// social read. Canned reads exist only for labeled synthetic fixtures.
-async function callGeminiJudge(token: RugcheckTokenData, pool: DexPoolData, opts: { synthetic: boolean }): Promise<JudgeOutcome> {
-  // Synthetic fixture: the bot-farm scenario carries a canned judge read.
-  if (opts.synthetic && token.symbol === 'BOTFARM') {
-    return {
-      verdict: 'SKIP',
-      confidence: 0.76,
-      why: 'Passes every hard factual check, but 42 identical posts detected from fresh accounts created this week with identical wording.',
-      x_read: 'One original post, sudden burst of 40+ bot accounts copy-pasting the exact same phrase within 3 minutes.',
-      main_risk: 'Manufactured hype farm. The buyers leave the second the posting routine pauses.',
-      source: 'fixture',
-    };
-  }
-
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    if (opts.synthetic) {
-      // Representative fixture evaluation (labeled synthetic end-to-end).
-      const isClean = token.symbol === 'ALPHA' || (token.riskScore !== null && token.riskScore < 30);
-      if (isClean) {
-        return {
-          verdict: 'BUY',
-          confidence: 0.86,
-          why: `Solid organic momentum for ${token.symbol}. High LP lock (${token.lpLockedPct}%), balanced holder curve (${token.top10Pct}%), and steady two-way volume.`,
-          x_read: 'Legitimate developer footprint, multiple active community discussions, no cloned contract address mismatches.',
-          main_risk: 'Standard high-volatility microcap pullback before next consolidation tier.',
-          source: 'fixture',
-        };
-      }
-      return {
-        verdict: 'SKIP',
-        confidence: 0.62,
-        why: `Questionable social velocity for ${token.symbol}. Engagement appears concentrated in repetitive promotional loops.`,
-        x_read: 'Limited original developer interaction; elevated churn rate among early wallets.',
-        main_risk: 'Premature liquidity exit upon next resistance peak.',
-        source: 'fixture',
-      };
-    }
-    // Live token, no judge configured: do NOT invent a social read.
-    return {
-      verdict: 'SKIP',
-      confidence: 0,
-      why: 'AI judge unavailable: GEMINI_API_KEY is not configured, so check 14 (social verification) was not performed. Token is not eligible for a BUY until the judge is configured.',
-      x_read: 'Not evaluated — no social evidence source connected.',
-      main_risk: 'Unverified social narrative: copycat/promotion risk unassessed.',
-      source: 'unavailable',
-    };
-  }
-
-  try {
-    const prompt = `You are the final cognitive filter on an autonomous Solana memecoin trading desk (Check 14).
-The token has already passed all 13 hard-coded factual checks (limits, rugcheck, liquidity, pool depth, age, honeypot).
-Your job is to read market narrative, copycat risk, social hype legitimacy, and holder behavior.
-
-TOKEN FACTS:
-- Symbol: ${token.symbol}
-- Name: ${token.name || token.symbol}
-- Mint: ${token.mint}
-- Risk Score: ${token.riskScore ?? 'unknown'}/100
-- LP Locked: ${token.lpLockedPct ?? 'unknown'}%
-- Top 10 Holders: ${token.top10Pct ?? 'unknown'}%
-- Creator/Dev Holds: ${token.devPct ?? 'unknown'}%
-- Insider-flagged holders: ${token.insiderHolders ?? 'unknown'} | Insider graph wallets: ${token.graphInsiders ?? 'unknown'}
-- Total Holders: ${token.holders ?? 'unknown'}
-- Pool Liquidity: $${pool.liquidityUsd !== null ? Math.round(pool.liquidityUsd).toLocaleString() : 'unknown'}
-- Pool Age: ${pool.ageMin ?? 'unknown'} minutes
-- Buys (1h): ${pool.buys1h ?? 'unknown'} | Sells (1h): ${pool.sells1h ?? 'unknown'}
-- Price: $${pool.priceUsd ?? 'unknown'}
-
-Respond ONLY with a valid JSON object matching this schema:
-{
-  "verdict": "BUY" | "SKIP",
-  "confidence": number between 0.0 and 1.0,
-  "why": "1-2 crisp sentences explaining the verdict",
-  "x_read": "read on social/X sentiment, copycat status, and community authenticity",
-  "main_risk": "primary failure mode or danger"
-}
-
-Directives:
-1. If anything resembles paid hype, copycat ticker, or astroturfed comments, verdict must be "SKIP".
-2. If genuine organic momentum with high confidence (>=0.70), output "BUY".
-3. Return raw JSON without markdown code fences.`;
-
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-trading-desk' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.3, maxOutputTokens: 500, responseMimeType: 'application/json' },
-      }),
-    });
-
-    if (res.ok) {
-      const data: any = await res.json();
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (text) {
-        const parsed = JSON.parse(text);
-        return {
-          verdict: parsed.verdict === 'BUY' ? 'BUY' : 'SKIP',
-          confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.75,
-          why: parsed.why || 'Evaluated through Gemini Cognitive Synthesis Engine',
-          x_read: parsed.x_read || 'Social presence verified against cloned CA patterns',
-          main_risk: parsed.main_risk || 'Microcap volatility and post-pump distribution',
-          source: 'gemini',
-        };
-      }
-    }
-  } catch (err: any) {
-    console.warn('Gemini Judge error:', err.message);
-  }
-
-  // The model call failed or returned nothing usable: report the judge as
-  // unavailable rather than inventing a social read.
-  return {
-    verdict: 'SKIP',
-    confidence: 0,
-    why: 'AI judge unavailable: the Gemini call failed or returned no usable verdict, so check 14 (social verification) was not performed.',
-    x_read: 'Not evaluated — judge call failed.',
-    main_risk: 'Unverified social narrative: copycat/promotion risk unassessed.',
-    source: 'unavailable',
-  };
-}
-
 // Preset scenarios are labeled SYNTHETIC FIXTURES (D4): their records carry
 // dataClass 'synthetic', their results carry `synthetic: true`, and their
 // check-log entries are excluded from evening-report statistics.
@@ -659,6 +494,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
       confidence: 1.0,
       reason: limits.reason || 'Blocked by risk limits',
       steps,
+      configVersion: currentConfig.configVersion,
+      configHash: currentConfig.configHash,
       ...(synthetic ? { synthetic: true } : {}),
     };
     logCheck(result);
@@ -669,20 +506,27 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
   steps[0].reasonCode = 'OK';
   steps[0].reason = undefined;
 
-  // 2. EVIDENCE + DETERMINISTIC VERIFICATION (checks 1–13; 14 reported UNKNOWN
-  //    by the deterministic layer until the judge stage below evaluates it)
+  // 2. EVIDENCE + PHASE 3 PIPELINE. The pipeline runs deterministic
+  //    verification first; the intelligence provider is invoked only when
+  //    checks 1–13 PASS (structural — see pipeline/pipeline.ts). Synthetic
+  //    fixtures are judged by the labeled fixture provider, never by a live
+  //    model call; live tokens go to Gemini.
   let rug: ProviderRecord<RugcheckTokenData>;
   let dex: ProviderRecord<DexscreenerTokenData>;
-  let report;
   if (preset) {
     rug = rugRecordFromRaw(preset.token);
     rug.provenance = `preset fixture: ${preset.key}`;
     dex = dexRecordFromRaw(preset.token.mint, preset.pool);
     dex.provenance = `preset fixture: ${preset.key}`;
-    report = verifyFromRecords(mint, rug, dex, currentConfig.facts, currentConfig.ticketUsd);
   } else {
-    ({ report, rug, dex } = await fetchAndVerifyToken(mint, currentConfig.facts, currentConfig.ticketUsd));
+    [rug, dex] = await Promise.all([fetchRugcheckReport(mint), fetchDexscreenerToken(mint)]);
   }
+
+  const run = await runPipeline(
+    { mint, source: preset ? 'preset-fixture' : 'direct', rug, dex, config: currentConfig },
+    { provider: preset ? new FixtureIntelligenceProvider() : new GeminiIntelligenceProvider() },
+  );
+  const report = run.verification;
 
   const rugData = rug.data;
   const pool = dex.data?.pool ?? null;
@@ -707,6 +551,7 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
   if (!report.eligible || !rugData || !pool) {
     // REJECTED (genuine FAIL) or INELIGIBLE (UNKNOWN/ERROR evidence gap).
     // Either way the token cannot be traded; the blocking check says which.
+    // The pipeline never invoked the AI provider for this token.
     const blocking = report.blocking;
     const stage: 'facts' | 'pool' = blocking && blocking.checkId > 9 ? 'pool' : 'facts';
     steps[14].reason = 'Not evaluated: deterministic verification did not pass';
@@ -721,31 +566,40 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
       steps,
       tokenData,
       verification: report,
+      pipeline: run,
+      configVersion: currentConfig.configVersion,
+      configHash: currentConfig.configHash,
       ...(synthetic ? { synthetic: true } : {}),
     };
     logCheck(result);
     return result;
   }
 
-  // 3. JUDGE STAGE (check 14): Gemini over the verified evidence. Runs only
-  //    after checks 1–13 PASS and can never override a deterministic result.
-  const judge = await callGeminiJudge(rugData, pool, { synthetic });
-  let finalVerdict = judge.verdict;
-  let finalReason = judge.why;
-  let judgeCode =
-    judge.source === 'unavailable' ? 'AI_JUDGE_UNAVAILABLE' : finalVerdict === 'BUY' ? 'AI_JUDGE_BUY' : 'AI_JUDGE_SKIP';
+  // 3. JUDGE STAGE (check 14) + FINAL RISK GATE — both already ran inside the
+  //    pipeline. The gate's recommendation is the desk's verdict; step 14
+  //    displays the derived check-14 result, gate-adjusted when the gate
+  //    itself is what stopped the trade (provider down/error, AI skip, low
+  //    confidence, excessive slippage).
+  const rec = run.recommendation;
+  const intel = run.intelligence;
+  const finalVerdict = rec.action;
+  const finalReason = rec.action === 'BUY' ? (intel?.narrative || rec.reason) : rec.reason;
 
-  if (finalVerdict === 'BUY' && judge.confidence < currentConfig.minConfidence) {
-    finalVerdict = 'SKIP';
-    finalReason = `low confidence: ${judge.confidence.toFixed(2)} is below minimum threshold ${currentConfig.minConfidence}`;
-    judgeCode = 'LOW_CONFIDENCE';
+  if (finalVerdict === 'BUY') {
+    steps[14].status = rec.check14.status;
+    steps[14].passed = rec.check14.status === 'PASS';
+    steps[14].reasonCode = rec.check14.status === 'PASS' ? 'AI_JUDGE_BUY' : rec.check14.reasonCode;
+    steps[14].reason = rec.check14.status === 'PASS' ? undefined : rec.check14.reason;
+  } else {
+    steps[14].status =
+      rec.reasonCode === 'AI_PROVIDER_UNAVAILABLE' ? 'UNKNOWN'
+      : rec.reasonCode === 'AI_PROVIDER_ERROR' ? 'ERROR'
+      : 'FAIL';
+    steps[14].passed = false;
+    steps[14].reasonCode = rec.reasonCode;
+    steps[14].reason = rec.reason;
   }
-
-  steps[14].passed = finalVerdict === 'BUY';
-  steps[14].status = finalVerdict === 'BUY' ? 'PASS' : 'FAIL';
-  steps[14].reasonCode = judgeCode;
-  steps[14].value = `${finalVerdict} (${Math.round(judge.confidence * 100)}% conf)`;
-  steps[14].reason = finalReason;
+  steps[14].value = `${finalVerdict} (${Math.round(rec.confidence * 100)}% conf)`;
 
   // 4. FILL OR APPROVAL ACTION (book.py). Pool price/liquidity are known here:
   //    checks 10–11 cannot PASS without them.
@@ -754,6 +608,9 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
   let actionStr = '';
   if (finalVerdict === 'BUY') {
     if (currentConfig.paper) {
+      // Phase 4 accounting: entry fee + slippage fold into cost basis so the
+      // position's break-even reflects what the fill actually cost.
+      const entryCosts = entryCostsUsd(currentConfig.ticketUsd, currentConfig);
       bookPositions[mint] = {
         mint,
         symbol: pool.symbol || symbol,
@@ -773,6 +630,9 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
         priceStale: false,
         lastPriceAt: Date.now(),
         priceSource: synthetic ? 'preset-fixture' : 'dexscreener',
+        costBasisUsd: Math.round((currentConfig.ticketUsd + entryCosts) * 100) / 100,
+        realizedPnlUsd: 0,
+        feesPaidUsd: entryCosts,
       };
 
       deskTrades.unshift({
@@ -799,11 +659,11 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
     timestamp: timeStr,
     stage: 'grok',
     verdict: finalVerdict,
-    confidence: judge.confidence,
+    confidence: rec.confidence,
     reason: finalReason,
-    why: judge.why,
-    x_read: judge.x_read,
-    main_risk: judge.main_risk,
+    why: intel?.narrative || undefined,
+    x_read: intel?.social.narrative || undefined,
+    main_risk: intel?.mainRisk || undefined,
     price,
     liq_usd: liqUsd,
     url: pool.url || undefined,
@@ -811,6 +671,9 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
     steps,
     tokenData,
     verification: report,
+    pipeline: run,
+    configVersion: currentConfig.configVersion,
+    configHash: currentConfig.configHash,
     ...(synthetic ? { synthetic: true } : {}),
   };
 
@@ -832,75 +695,36 @@ function logCheck(result: TokenAuditResult) {
   if (deskCheckLogs.length > 50) deskCheckLogs.pop();
 }
 
-// Exit-rule evaluation against the position's CURRENT recorded price. Shared by
-// the watcher (after a live refresh) and the dashboard's explicit simulate_*
-// actions (which set a hypothetical price first and are labeled SIMULATED).
+// Exit-rule evaluation against the position's CURRENT recorded price,
+// delegated to the Phase 4 exit engine (risk/exits.ts) — one accounting path
+// for watcher exits, simulated dashboard actions, and manual sells. The
+// adapter converts fills into desk trade records and lifecycle events.
+function ensureAccounting(p: OpenPosition): void {
+  if (p.costBasisUsd === undefined) p.costBasisUsd = Math.round(p.qty * p.entry * 100) / 100;
+  if (p.realizedPnlUsd === undefined) p.realizedPnlUsd = 0;
+  if (p.feesPaidUsd === undefined) p.feesPaidUsd = 0;
+}
+
 function evaluatePositionRules(mint: string, p: OpenPosition, events: string[]): void {
-  const newPrice = p.currentPrice;
-  const pct = p.pnlPct;
-  const hours = p.hoursOpen;
-
-  const executeSell = (frac: number, reason: string) => {
-    const q = Math.min(p.qty, p.qty0 * frac);
-    const pnl = Math.round(q * (newPrice - p.entry) * 100) / 100;
-    p.qty -= q;
-    const isClose = p.qty <= p.qty0 * 1e-5;
-    const action: 'close' | 'partial' = isClose ? 'close' : 'partial';
-
+  ensureAccounting(p);
+  const evaluation = evaluatePositionExits(p as ExitPositionState, currentConfig);
+  for (const fill of evaluation.fills) {
     deskTrades.unshift({
       time: new Date().toISOString().replace('T', ' ').slice(0, 16),
       mint,
       symbol: p.symbol,
-      action,
-      usd: Math.round(q * newPrice * 100) / 100,
-      pnl,
-      reason,
+      action: fill.isClose ? 'close' : 'partial',
+      usd: fill.netUsd,
+      pnl: fill.realizedPnlUsd,
+      reason: fill.reason,
     });
-
-    const verb = currentConfig.paper ? 'sold' : 'SELL NOW in your wallet';
-    const sizeStr = isClose ? 'the rest' : `${Math.round(frac * 100)}%`;
-    const eventMsg = `${p.symbol}: ${verb} ${sizeStr} at ${pct > 0 ? '+' : ''}${pct}% (${reason}), pnl ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`;
+  }
+  for (const eventMsg of evaluation.events) {
     events.push(eventMsg);
     deskEvents.unshift(eventMsg);
-
-    if (isClose) {
-      delete bookPositions[mint];
-    }
-    return pnl;
-  };
-
-  // Rule 1: Liquidity pulled 40% from entry: IMMEDIATE OUT, beats all rules
-  if (p.currentLiqUsd < p.liq0 * (1 - currentConfig.exit.liqDropPct / 100)) {
-    executeSell(1.0, 'liquidity_pulled');
-    return;
   }
-
-  // Rule 2: Hard stop (-35%)
-  if (pct <= currentConfig.exit.stopPct) {
-    executeSell(1.0, 'stop');
-    return;
-  }
-
-  // Rule 3: Take-Profit Ladder (+100% sells half, +200% sells quarter)
-  const ladder = currentConfig.exit.ladder;
-  if (p.steps < ladder.length && pct >= ladder[p.steps][0]) {
-    const [targetPct, sellFrac] = ladder[p.steps];
-    executeSell(sellFrac, `take_profit_${targetPct}`);
-    p.steps += 1;
-    p.trailingArmed = true;
-    return;
-  }
-
-  // Rule 4: Trailing Stop (arms after first take, out when drops 30% from peak)
-  if (p.steps > 0 && newPrice <= p.peak * (1 - currentConfig.exit.trailPct / 100)) {
-    executeSell(1.0, 'trailing_stop');
-    return;
-  }
-
-  // Rule 5: Time Stop (six hours without +20% -> out, dead money)
-  if (hours >= currentConfig.exit.timeStopHours && pct < currentConfig.exit.timeStopMinPct) {
-    executeSell(1.0, 'time_stop');
-    return;
+  if (evaluation.closed) {
+    delete bookPositions[mint];
   }
 }
 
@@ -1031,38 +855,34 @@ export function executeTradeAction(mint: string, action: string, value?: number)
     return { success: false, message: `Position for ${mint} not found in book` };
   }
 
-  if (action === 'sell_half') {
-    const q = p.qty0 * 0.5;
-    const pnl = Math.round(q * (p.currentPrice - p.entry) * 100) / 100;
-    p.qty -= q;
+  if (action === 'sell_half' || action === 'sell_all') {
+    // Manual sells go through the same Phase 4 accounting path as rule exits:
+    // slipped fill price, fees, cost-basis release, net realized P&L.
+    ensureAccounting(p);
+    const isAll = action === 'sell_all';
+    const fill = executeManualSell(
+      p as ExitPositionState,
+      currentConfig,
+      isAll ? 'all' : 'half_original',
+      isAll ? 'manual_close' : 'manual_take_50',
+    );
+    if (!fill) {
+      return { success: false, message: `Could not execute ${action} for ${p.symbol}: no sellable quantity at a valid price` };
+    }
     deskTrades.unshift({
       time: new Date().toISOString().replace('T', ' ').slice(0, 16),
       mint,
       symbol: p.symbol,
-      action: 'partial',
-      usd: Math.round(q * p.currentPrice * 100) / 100,
-      pnl,
-      reason: 'manual_take_50',
+      action: fill.isClose ? 'close' : 'partial',
+      usd: fill.netUsd,
+      pnl: fill.realizedPnlUsd,
+      reason: fill.reason,
     });
-    deskEvents.unshift(`${p.symbol}: manual sold 50%, pnl ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`);
-    return { success: true, message: `Sold 50% of ${p.symbol}`, pnl };
-  }
-
-  if (action === 'sell_all') {
-    const q = p.qty;
-    const pnl = Math.round(q * (p.currentPrice - p.entry) * 100) / 100;
-    delete bookPositions[mint];
-    deskTrades.unshift({
-      time: new Date().toISOString().replace('T', ' ').slice(0, 16),
-      mint,
-      symbol: p.symbol,
-      action: 'close',
-      usd: Math.round(q * p.currentPrice * 100) / 100,
-      pnl,
-      reason: 'manual_close',
-    });
-    deskEvents.unshift(`${p.symbol}: manual closed 100%, pnl ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`);
-    return { success: true, message: `Closed 100% of ${p.symbol}`, pnl };
+    if (fill.isClose) delete bookPositions[mint];
+    deskEvents.unshift(
+      `${p.symbol}: manual ${isAll ? 'closed 100%' : 'sold 50%'}, pnl ${fill.realizedPnlUsd >= 0 ? '+' : ''}$${fill.realizedPnlUsd.toFixed(2)} net of fees`,
+    );
+    return { success: true, message: `${isAll ? 'Closed 100%' : 'Sold 50%'} of ${p.symbol}`, pnl: fill.realizedPnlUsd };
   }
 
   if (action === 'simulate_pump') {
@@ -1099,19 +919,16 @@ export function executeTradeAction(mint: string, action: string, value?: number)
   return { success: false, message: `Unknown action: ${action}` };
 }
 
-// Config management
-export function getTradingConfig(): DeskConfig {
+// Config management (Phase 4: versioned config — every update re-issues the
+// content hash, so decisions made under different parameters are always
+// distinguishable by configVersion + configHash).
+export function getTradingConfig(): TradingConfig {
   return currentConfig;
 }
 
-export function updateTradingConfig(newCfg: Partial<DeskConfig>): DeskConfig {
-  currentConfig = {
-    ...currentConfig,
-    ...newCfg,
-    facts: { ...currentConfig.facts, ...(newCfg.facts || {}) },
-    exit: { ...currentConfig.exit, ...(newCfg.exit || {}) },
-  };
-  deskEvents.unshift(`Config updated: Ticket=$${currentConfig.ticketUsd}, MaxOpen=${currentConfig.maxOpen}, Stop=${currentConfig.exit.stopPct}%, Paper=${currentConfig.paper}`);
+export function updateTradingConfig(newCfg: Partial<TradingConfig>): TradingConfig {
+  currentConfig = mergeTradingConfig(currentConfig, newCfg);
+  deskEvents.unshift(`Config updated (v${currentConfig.configVersion} #${currentConfig.configHash}): Ticket=$${currentConfig.ticketUsd}, MaxOpen=${currentConfig.maxOpen}, Stop=${currentConfig.exit.stopPct}%, Paper=${currentConfig.paper}`);
   return currentConfig;
 }
 
@@ -1121,6 +938,7 @@ export function getTradingStatus() {
   const openCount = Object.keys(bookPositions).length;
   const day = new Date().toISOString().slice(0, 10);
   const entriesToday = deskTrades.filter((t) => t.action === 'open' && t.time.startsWith(day)).length;
+  const risk = riskStatus(deskStateView(), currentConfig);
 
   return {
     config: currentConfig,
@@ -1129,10 +947,13 @@ export function getTradingStatus() {
     checkLogs: deskCheckLogs.slice(0, 25),
     events: deskEvents.slice(0, 15),
     todayPnl,
+    // Phase 4 risk-governor status: equity, the effective (equity-relative)
+    // daily-loss limit, exposure headroom, stale book, emergency stop.
+    risk,
     limitsStatus: {
       todayPnl,
-      haltFloorUsd: -currentConfig.dailyLossHaltUsd,
-      isHalted: todayPnl <= -currentConfig.dailyLossHaltUsd,
+      haltFloorUsd: -risk.effectiveDailyLossLimitUsd,
+      isHalted: todayPnl <= -risk.effectiveDailyLossLimitUsd || risk.emergencyStop.active,
       openSlots: openCount,
       maxSlots: currentConfig.maxOpen,
       entriesToday,
@@ -1142,7 +963,8 @@ export function getTradingStatus() {
 }
 
 export function resetTradingDesk() {
-  currentConfig = { ...DEFAULT_DESK_CONFIG };
+  currentConfig = defaultTradingConfig();
+  setEmergencyStop(false);
   // Reset returns to a genuinely empty book (D3) — no re-seeded demo state.
   bookPositions = {};
   deskTrades = [];

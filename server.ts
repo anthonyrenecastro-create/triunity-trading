@@ -14,6 +14,7 @@ import {
   runWatcherCycle,
   generateEveningReport,
   resetTradingDesk,
+  setDeskEmergencyStop,
   PRESET_SCENARIOS,
 } from './src/server/tradingEngine';
 import { fetchDexscreenerQuotes } from './src/server/marketdata/dexscreener';
@@ -347,6 +348,18 @@ app.get('/api/trading/report', (req: Request, res: Response) => {
 app.post('/api/trading/reset', (req: Request, res: Response) => {
   resetTradingDesk();
   res.json({ success: true, status: getTradingStatus() });
+});
+
+// Phase 4 risk governor: global emergency stop. While engaged, ALL new
+// entries are blocked at the limits guard; exits continue normally.
+app.post('/api/trading/emergency-stop', (req: Request, res: Response) => {
+  const { active, reason } = req.body || {};
+  if (typeof active !== 'boolean') {
+    res.status(400).json({ error: 'Body must include { active: boolean, reason?: string }' });
+    return;
+  }
+  const state = setDeskEmergencyStop(active, typeof reason === 'string' ? reason : undefined);
+  res.json({ success: true, emergencyStop: state, status: getTradingStatus() });
 });
 
 app.get('/api/trading/presets', (req: Request, res: Response) => {

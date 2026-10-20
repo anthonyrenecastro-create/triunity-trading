@@ -192,6 +192,7 @@ export interface CheckStepDetail {
 }
 
 import type { VerificationReport } from '../server/verification/types';
+import type { PipelineRun } from '../server/pipeline/types';
 
 export interface TokenAuditResult {
   mint: string;
@@ -205,6 +206,13 @@ export interface TokenAuditResult {
    *  PASS/FAIL/UNKNOWN/ERROR + reason codes). Additive; `verdict` above stays
    *  the dashboard-facing BUY/SKIP summary. */
   verification?: VerificationReport;
+  /** Full Phase 3 pipeline run (stage records for every stage, governor and
+   *  bridge outputs, gate decision). Additive; present on all checks that
+   *  reach the verification stage. */
+  pipeline?: PipelineRun;
+  /** Risk-governor config identity that produced this result (Phase 4). */
+  configVersion?: string;
+  configHash?: string;
   /** True when the result was produced from a preset synthetic fixture. */
   synthetic?: boolean;
   why?: string;
@@ -255,6 +263,13 @@ export interface OpenPosition {
   /** ms epoch of the last successful live price observation. */
   lastPriceAt?: number;
   priceSource?: string;
+  /** Phase 4 fill accounting: remaining cost basis of the remaining qty
+   *  (entry ticket + entry fee/slippage), accumulated realized P&L net of
+   *  fees, and accumulated fees paid. Realized and unrealized stay separate:
+   *  unrealizedUsd above is derived from qty x (currentPrice - entry) only. */
+  costBasisUsd?: number;
+  realizedPnlUsd?: number;
+  feesPaidUsd?: number;
 }
 
 export interface TradeRecord {
