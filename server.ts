@@ -15,8 +15,12 @@ import {
   generateEveningReport,
   resetTradingDesk,
   setDeskEmergencyStop,
+  initTradingEngine,
+  flushPersistence,
   PRESET_SCENARIOS,
 } from './src/server/tradingEngine';
+import { runAndStoreBacktest, getStoredBacktest, listStoredBacktests } from './src/server/backtest/service';
+import { loadFixtureDataset, validateDataset, listFixtureDatasets } from './src/server/backtest/datasets';
 import { fetchDexscreenerQuotes } from './src/server/marketdata/dexscreener';
 import type { FinanceFeedItem } from './src/types/triunity';
 
@@ -322,10 +326,13 @@ app.post('/api/trading/scan', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/trading/positions/action', (req: Request, res: Response) => {
+app.post('/api/trading/positions/action', async (req: Request, res: Response) => {
   try {
     const { mint, action, value } = req.body;
     const result = executeTradeAction(mint, action, value);
+    // Manual sells write through to the ledger (Phase 7); flush so the fill
+    // is durable before the response is sent.
+    await flushPersistence();
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Action failed' });
@@ -345,9 +352,59 @@ app.get('/api/trading/report', (req: Request, res: Response) => {
   res.json(generateEveningReport());
 });
 
-app.post('/api/trading/reset', (req: Request, res: Response) => {
+app.post('/api/trading/reset', async (req: Request, res: Response) => {
   resetTradingDesk();
+  await flushPersistence();
   res.json({ success: true, status: getTradingStatus() });
+});
+
+// Phase 6 backtesting: chronological replay over recorded observations or a
+// labeled fixture dataset. Runs are stored whole (config + fills + equity
+// curve + metrics) and addressable by run id. Inline datasets must declare
+// dataClass 'historical' | 'synthetic' — unlabeled data is rejected.
+app.get('/api/trading/backtest/fixtures', (req: Request, res: Response) => {
+  res.json({ fixtures: listFixtureDatasets() });
+});
+
+app.post('/api/trading/backtest', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const dataset = body.datasetName
+      ? loadFixtureDataset(String(body.datasetName))
+      : validateDataset(body.dataset);
+    const result = await runAndStoreBacktest(dataset, {
+      startingCapitalUsd: typeof body.startingCapitalUsd === 'number' ? body.startingCapitalUsd : undefined,
+      from: typeof body.from === 'number' ? body.from : undefined,
+      to: typeof body.to === 'number' ? body.to : undefined,
+      trainEnd: typeof body.trainEnd === 'number' ? body.trainEnd : undefined,
+      optimizeEnd: typeof body.optimizeEnd === 'number' ? body.optimizeEnd : undefined,
+      tradingConfig: getTradingConfig(),
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Backtest failed' });
+  }
+});
+
+app.get('/api/trading/backtests', async (req: Request, res: Response) => {
+  try {
+    res.json({ runs: await listStoredBacktests() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list backtests' });
+  }
+});
+
+app.get('/api/trading/backtest/:runId', async (req: Request, res: Response) => {
+  try {
+    const run = await getStoredBacktest(req.params.runId);
+    if (!run) {
+      res.status(404).json({ error: `backtest run not found: ${req.params.runId}` });
+      return;
+    }
+    res.json(run);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load backtest run' });
+  }
 });
 
 // Phase 4 risk governor: global emergency stop. While engaged, ALL new
@@ -766,6 +823,11 @@ When you synthesize the empirical data with the bigger picture, the key is balan
 
 // Setup Vite middleware in dev or static files in production
 async function startServer() {
+  // Phase 7: hydrate the desk book from the PostgreSQL ledger (when
+  // configured) before serving traffic, so no request can observe — or
+  // mutate — a pre-hydration book.
+  await initTradingEngine();
+
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {

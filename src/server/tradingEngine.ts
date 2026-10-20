@@ -21,6 +21,14 @@ import {
 } from './risk/exits';
 import { runPipeline } from './pipeline/pipeline';
 import { FixtureIntelligenceProvider, GeminiIntelligenceProvider } from './pipeline/providers';
+import { randomUUID } from 'crypto';
+import {
+  enqueuePersist, flushPersistence, getPersistenceStatus, initPersistence, getRepository,
+} from './db/persist';
+import type { ObservationInput, OpenPositionInput, SnapshotInput } from './db/repository';
+import { accountEquityUsd, openExposureUsd } from './risk/governor';
+import type { ExitFill } from './risk/exits';
+import type { PipelineRun } from './pipeline/types';
 
 // Phase 4: the desk config is the versioned TradingConfig (version + content
 // hash + risk-governor parameters). DEFAULT_DESK_CONFIG keeps its name for
@@ -45,6 +53,168 @@ let bookPositions: Record<string, OpenPosition> = {};
 let deskTrades: TradeRecord[] = [];
 let deskCheckLogs: CheckLogItem[] = [];
 let deskEvents: string[] = [];
+
+// --- Phase 7 persistence wiring -------------------------------------------
+// The in-memory book above is the runtime working set. When DATABASE_URL is
+// configured, initTradingEngine() hydrates it from the PostgreSQL ledger
+// (the source of truth) and every mutation below writes through
+// transactionally via the persist facade. When no database is configured the
+// desk runs in explicitly-labeled ephemeral mode (see getTradingStatus).
+
+let engineInitPromise: Promise<void> | null = null;
+
+export function initTradingEngine(): Promise<void> {
+  if (engineInitPromise) return engineInitPromise;
+  engineInitPromise = (async () => {
+    await initPersistence();
+    const repo = getRepository();
+    if (repo.mode !== 'postgres') return;
+    const book = await repo.loadBook();
+    bookPositions = {};
+    for (const p of book.positions) bookPositions[p.mint] = p;
+    deskTrades = book.trades;
+    deskCheckLogs = book.checkLogs;
+    if (book.config) currentConfig = book.config;
+    enqueuePersist((r) => r.saveConfigSnapshot(currentConfig));
+    await flushPersistence();
+    deskEvents.unshift(
+      `Desk state hydrated from PostgreSQL ledger: ${book.positions.length} open position(s), ${book.trades.length} recorded fill(s), ${book.checkLogs.length} check log(s)`,
+    );
+  })();
+  return engineInitPromise;
+}
+
+function bookSnapshot(): SnapshotInput {
+  const view = deskStateView();
+  return {
+    equityUsd: accountEquityUsd(view, currentConfig),
+    realizedPnlUsd: Math.round(view.trades.reduce((a, t) => a + (t.pnl || 0), 0) * 100) / 100,
+    openPositions: view.positions.length,
+    exposureUsd: openExposureUsd(view),
+  };
+}
+
+function observationFromDex(rec: ProviderRecord<DexscreenerTokenData>): ObservationInput {
+  const pool = rec.data?.pool ?? null;
+  return {
+    provider: rec.provider,
+    subject: rec.subject,
+    pairAddress: pool?.pairAddress ?? null,
+    observedAtMs: rec.fetchedAt,
+    priceUsd: pool?.priceUsd ?? null,
+    liquidityUsd: pool?.liquidityUsd ?? null,
+    buys1h: pool?.buys1h ?? null,
+    sells1h: pool?.sells1h ?? null,
+    freshness: rec.freshness,
+    dataClass: rec.dataClass,
+    provenance: rec.provenance,
+    validation: rec.validation,
+    payload: rec.data,
+  };
+}
+
+function observationFromRug(rec: ProviderRecord<RugcheckTokenData>): ObservationInput {
+  return {
+    provider: rec.provider,
+    subject: rec.subject,
+    pairAddress: null,
+    observedAtMs: rec.fetchedAt,
+    priceUsd: null,
+    liquidityUsd: null,
+    buys1h: null,
+    sells1h: null,
+    freshness: rec.freshness,
+    dataClass: rec.dataClass,
+    provenance: rec.provenance,
+    validation: rec.validation,
+    payload: rec.data,
+  };
+}
+
+/** Persist one token-check outcome (observations + verification report + AI
+ *  decision + check log, and the position open when the check bought) as
+ *  ordered write units. The check outcome is enqueued BEFORE the open so the
+ *  verification_reports row exists when the position references it. */
+function persistCheckOutcome(
+  result: TokenAuditResult,
+  run: PipelineRun | null,
+  rug: ProviderRecord<RugcheckTokenData> | null,
+  dex: ProviderRecord<DexscreenerTokenData> | null,
+  reportId: string | null,
+  pendingOpen: OpenPositionInput | null,
+): void {
+  const observations: ObservationInput[] = [];
+  if (rug) observations.push(observationFromRug(rug));
+  if (dex) observations.push(observationFromDex(dex));
+  const checkLog: CheckLogItem = {
+    time: result.timestamp,
+    mint: result.mint,
+    symbol: result.symbol,
+    stage: result.stage,
+    verdict: result.verdict,
+    confidence: result.confidence,
+    reason: result.reason,
+    ...(result.synthetic ? { synthetic: true } : {}),
+  };
+  const cfg = currentConfig;
+  enqueuePersist((repo) =>
+    repo.recordCheckOutcome({
+      reportId,
+      report: run?.verification ?? result.verification ?? null,
+      run,
+      observations,
+      checkLog,
+      configVersion: cfg.configVersion,
+      configHash: cfg.configHash,
+    }),
+  );
+  if (pendingOpen) {
+    enqueuePersist(async (repo) => {
+      await repo.recordOpen(pendingOpen);
+    });
+  }
+}
+
+/** Persist one exit/manual fill against a position. Idempotency keys derive
+ *  from the position's ledger id + its fill sequence, so replaying this unit
+ *  (or the engine restarting mid-flight) can never double-apply the fill. */
+function persistExitFill(mint: string, p: OpenPosition, fill: ExitFill, kind: 'exit' | 'manual'): void {
+  if (!p.id) return; // position predates ledger ids; nothing durable to attach to
+  const positionId = p.id;
+  p.fillSeq = (p.fillSeq ?? 0) + 1;
+  const seq = p.fillSeq;
+  const positionSnapshot = structuredClone(p);
+  const cfg = currentConfig;
+  const snapshot = bookSnapshot();
+  enqueuePersist(async (repo) => {
+    await repo.recordExitFill({
+      positionId,
+      position: positionSnapshot,
+      orderId: randomUUID(),
+      orderIdempotencyKey: `exit-order:${positionId}:${seq}`,
+      fillId: randomUUID(),
+      fillIdempotencyKey: `fill:exit:${positionId}:${seq}`,
+      fill: {
+        qty: fill.qty,
+        price: fill.price,
+        fillPrice: fill.fillPrice,
+        grossUsd: fill.grossUsd,
+        feeUsd: fill.feeUsd,
+        netUsd: fill.netUsd,
+        costReleasedUsd: fill.costReleasedUsd,
+        realizedPnlUsd: fill.realizedPnlUsd,
+        fractionOfOriginal: fill.fractionOfOriginal,
+        isClose: fill.isClose,
+        slippageExceeded: fill.slippageExceeded,
+        reason: fill.reason,
+      },
+      kind,
+      configVersion: cfg.configVersion,
+      configHash: cfg.configHash,
+      snapshot,
+    });
+  });
+}
 
 // Helper: Today's Realized PnL
 export function getTodayPnl(): number {
@@ -71,10 +241,22 @@ export function setDeskEmergencyStop(active: boolean, reason?: string): { active
   deskEvents.unshift(
     state.active ? `EMERGENCY STOP ENGAGED: ${state.reason || 'no reason recorded'} — all new entries blocked` : 'Emergency stop cleared — entries re-enabled',
   );
+  enqueuePersist((repo) =>
+    repo.recordRiskEvent({
+      kind: 'emergency_stop',
+      detail: state.active ? `engaged: ${state.reason || 'no reason recorded'}` : 'cleared',
+      data: { active: state.active, since: state.since },
+    }),
+  );
   return state;
 }
 
 export { getEmergencyStop };
+
+// Phase 7: server routes that trigger synchronous mutations (manual position
+// actions, config posts, resets) await this before responding so the ledger
+// write is durable by the time the response is sent.
+export { flushPersistence, getPersistenceStatus };
 
 // 02. FACTS RUG FILTER (rugcheck.py: report + fact_kill)
 export interface RawRugcheckData {
@@ -469,6 +651,7 @@ function buildTokenData(rug: RugcheckTokenData | null, pool: DexPoolData | null)
 
 // MAIN 14-CHECK AUDIT RUNNER (verification-driven, Phase 2)
 export async function runTokenCheck(mintInput: string, scenarioKey?: string): Promise<TokenAuditResult> {
+  await initTradingEngine();
   const mint = mintInput.trim();
   const timeStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
   const preset = findPreset(mint, scenarioKey);
@@ -499,6 +682,11 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
       ...(synthetic ? { synthetic: true } : {}),
     };
     logCheck(result);
+    persistCheckOutcome(result, null, null, null, null, null);
+    enqueuePersist((repo) =>
+      repo.recordRiskEvent({ kind: 'guard_block', mint, detail: limits.reason || 'Blocked by risk limits' }),
+    );
+    await flushPersistence();
     return result;
   }
   steps[0].passed = true;
@@ -572,6 +760,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
       ...(synthetic ? { synthetic: true } : {}),
     };
     logCheck(result);
+    persistCheckOutcome(result, run, rug, dex, randomUUID(), null);
+    await flushPersistence();
     return result;
   }
 
@@ -606,11 +796,14 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
   const price = pool.priceUsd ?? 0;
   const liqUsd = pool.liquidityUsd ?? 0;
   let actionStr = '';
+  let pendingOpen: OpenPositionInput | null = null;
+  const reportId = randomUUID();
   if (finalVerdict === 'BUY') {
     if (currentConfig.paper) {
       // Phase 4 accounting: entry fee + slippage fold into cost basis so the
       // position's break-even reflects what the fill actually cost.
       const entryCosts = entryCostsUsd(currentConfig.ticketUsd, currentConfig);
+      const positionId = randomUUID();
       bookPositions[mint] = {
         mint,
         symbol: pool.symbol || symbol,
@@ -633,6 +826,38 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
         costBasisUsd: Math.round((currentConfig.ticketUsd + entryCosts) * 100) / 100,
         realizedPnlUsd: 0,
         feesPaidUsd: entryCosts,
+        id: positionId,
+        fillSeq: 0,
+      };
+
+      // Phase 7: the ledger's entry order + fill for this open. The fill is
+      // derived from the same accounting as the position: quantity bought at
+      // the observed price, executed at the slipped price, fee on top; total
+      // cash out (gross + fee) matches the position's cost basis to first
+      // order. Idempotency keys derive from the position id.
+      const entryFillPrice = price * (1 + currentConfig.risk.slippagePct / 100);
+      const entryGross = bookPositions[mint].qty0 * entryFillPrice;
+      const entryFee = (entryGross * currentConfig.risk.feePct) / 100;
+      const round2 = (n: number): number => Math.round(n * 100) / 100;
+      pendingOpen = {
+        positionId,
+        position: structuredClone(bookPositions[mint]),
+        orderId: randomUUID(),
+        orderIdempotencyKey: `entry-order:${positionId}`,
+        fillIdempotencyKey: `fill:entry:${positionId}`,
+        entryFill: {
+          qty: bookPositions[mint].qty0,
+          price,
+          fillPrice: entryFillPrice,
+          grossUsd: round2(entryGross),
+          feeUsd: round2(entryFee),
+          netUsd: round2(entryGross + entryFee),
+        },
+        ticketUsd: currentConfig.ticketUsd,
+        verificationReportId: reportId,
+        configVersion: currentConfig.configVersion,
+        configHash: currentConfig.configHash,
+        snapshot: bookSnapshot(),
       };
 
       deskTrades.unshift({
@@ -678,6 +903,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
   };
 
   logCheck(finalResult);
+  persistCheckOutcome(finalResult, run, rug, dex, reportId, pendingOpen);
+  await flushPersistence();
   return finalResult;
 }
 
@@ -705,7 +932,7 @@ function ensureAccounting(p: OpenPosition): void {
   if (p.feesPaidUsd === undefined) p.feesPaidUsd = 0;
 }
 
-function evaluatePositionRules(mint: string, p: OpenPosition, events: string[]): void {
+function evaluatePositionRules(mint: string, p: OpenPosition, events: string[], opts?: { persist?: boolean }): void {
   ensureAccounting(p);
   const evaluation = evaluatePositionExits(p as ExitPositionState, currentConfig);
   for (const fill of evaluation.fills) {
@@ -718,6 +945,10 @@ function evaluatePositionRules(mint: string, p: OpenPosition, events: string[]):
       pnl: fill.realizedPnlUsd,
       reason: fill.reason,
     });
+    // Phase 7 write-through. Simulated dashboard actions (pump/dump/pull)
+    // pass persist:false — their fills are computed from invented prices and
+    // must never enter the ledger as if they were real fills.
+    if (opts?.persist !== false) persistExitFill(mint, p, fill, 'exit');
   }
   for (const eventMsg of evaluation.events) {
     events.push(eventMsg);
@@ -734,6 +965,7 @@ function evaluatePositionRules(mint: string, p: OpenPosition, events: string[]):
 // P&L and exit-rule evaluation are frozen at the last verified values. No
 // price is ever invented.
 export async function runWatcherCycle(): Promise<string[]> {
+  await initTradingEngine();
   const events: string[] = [];
   const entries = Object.entries(bookPositions);
 
@@ -742,9 +974,26 @@ export async function runWatcherCycle(): Promise<string[]> {
 
     const quote = await fetchDexscreenerQuote(mint);
     if (quote.priceUsd === null) {
+      // Failed exit/price refresh: the position stays open and flagged stale
+      // (Phase 6 failed-exit handling) — it is never force-closed at an
+      // invented price. The stale transition is a ledger risk event.
+      if (p.priceStale !== true) {
+        enqueuePersist((repo) =>
+          repo.recordRiskEvent({
+            kind: 'stale_price',
+            mint,
+            detail: `${p.symbol}: live price refresh failed (${quote.record.error || 'no price reported'}); position frozen at last verified price`,
+          }),
+        );
+      }
       p.priceStale = true;
       continue;
     }
+
+    // Phase 7: every verified quote becomes a recorded market observation —
+    // this is the dataset backtests replay from.
+    const observation = observationFromDex(quote.record);
+    enqueuePersist((repo) => repo.recordObservation(observation));
 
     p.priceStale = false;
     p.lastPriceAt = quote.record.fetchedAt;
@@ -760,13 +1009,20 @@ export async function runWatcherCycle(): Promise<string[]> {
   }
 
   if (deskEvents.length > 50) deskEvents = deskEvents.slice(0, 50);
+  await flushPersistence();
   return events;
 }
 
 // 07. LEAD SCANNER (scan.py)
 export async function runScan(): Promise<TokenAuditResult[]> {
+  await initTradingEngine();
   const { mints } = await fetchLatestTokenProfiles();
   const candidates = mints.slice(0, 4);
+  for (const mint of candidates) {
+    enqueuePersist((repo) =>
+      repo.recordDiscovery({ mint, symbol: null, source: 'scan', provenance: 'dexscreener token-profiles/latest' }),
+    );
+  }
 
   // Discovery provider unavailable/empty: fall back to the preset fixtures so
   // the pipeline stays exercisable. Those results are labeled synthetic
@@ -829,7 +1085,7 @@ export function generateEveningReport(): EveningReport {
     mostCommonKill = { reason: reasonEntries[0][0], count: reasonEntries[0][1] };
   }
 
-  return {
+  const report: EveningReport = {
     day,
     paper: currentConfig.paper,
     checkedCount: todaysChecks.length,
@@ -846,6 +1102,9 @@ export function generateEveningReport(): EveningReport {
     worstTrade,
     mostCommonKill,
   };
+  // Phase 7: the daily report is a ledger record, not just a response body.
+  enqueuePersist((repo) => repo.saveDailyReport(report.day, report));
+  return report;
 }
 
 // User Actions on Positions (Manual sell, Simulate Pump, Dump, Liquidity Pull)
@@ -878,6 +1137,7 @@ export function executeTradeAction(mint: string, action: string, value?: number)
       pnl: fill.realizedPnlUsd,
       reason: fill.reason,
     });
+    persistExitFill(mint, p, fill, 'manual');
     if (fill.isClose) delete bookPositions[mint];
     deskEvents.unshift(
       `${p.symbol}: manual ${isAll ? 'closed 100%' : 'sold 50%'}, pnl ${fill.realizedPnlUsd >= 0 ? '+' : ''}$${fill.realizedPnlUsd.toFixed(2)} net of fees`,
@@ -894,7 +1154,7 @@ export function executeTradeAction(mint: string, action: string, value?: number)
     p.unrealizedUsd = Math.round((p.qty * (p.currentPrice - p.entry)) * 100) / 100;
     deskEvents.unshift(`${p.symbol}: SIMULATED PUMP +120% to $${p.currentPrice}`);
     // Run watcher immediately to execute ladder
-    evaluatePositionRules(mint, p, []);
+    evaluatePositionRules(mint, p, [], { persist: false });
     return { success: true, message: `Simulated +120% pump on ${p.symbol}. Ladder TP1 evaluated!` };
   }
 
@@ -904,7 +1164,7 @@ export function executeTradeAction(mint: string, action: string, value?: number)
     p.pnlPct = Math.round(((p.currentPrice / p.entry) - 1) * 1000) / 10;
     p.unrealizedUsd = Math.round((p.qty * (p.currentPrice - p.entry)) * 100) / 100;
     deskEvents.unshift(`${p.symbol}: SIMULATED DUMP -40% to $${p.currentPrice}`);
-    evaluatePositionRules(mint, p, []);
+    evaluatePositionRules(mint, p, [], { persist: false });
     return { success: true, message: `Simulated -40% dump on ${p.symbol}. Hard stop evaluated!` };
   }
 
@@ -912,7 +1172,7 @@ export function executeTradeAction(mint: string, action: string, value?: number)
     // Simulates 50% liquidity pull to test Liquidity Pulled Stop
     p.currentLiqUsd = Math.round(p.liq0 * 0.45);
     deskEvents.unshift(`${p.symbol}: SIMULATED LIQUIDITY PULL (Liquidity dropped 55% from entry!)`);
-    evaluatePositionRules(mint, p, []);
+    evaluatePositionRules(mint, p, [], { persist: false });
     return { success: true, message: `Simulated liquidity pull on ${p.symbol}. Emergency exit evaluated!` };
   }
 
@@ -929,6 +1189,9 @@ export function getTradingConfig(): TradingConfig {
 export function updateTradingConfig(newCfg: Partial<TradingConfig>): TradingConfig {
   currentConfig = mergeTradingConfig(currentConfig, newCfg);
   deskEvents.unshift(`Config updated (v${currentConfig.configVersion} #${currentConfig.configHash}): Ticket=$${currentConfig.ticketUsd}, MaxOpen=${currentConfig.maxOpen}, Stop=${currentConfig.exit.stopPct}%, Paper=${currentConfig.paper}`);
+  // Phase 7: every distinct config body becomes a versioned ledger snapshot.
+  const snapshot = currentConfig;
+  enqueuePersist((repo) => repo.saveConfigSnapshot(snapshot));
   return currentConfig;
 }
 
@@ -942,6 +1205,9 @@ export function getTradingStatus() {
 
   return {
     config: currentConfig,
+    // Phase 7: persistence is never silent. In ephemeral mode this says so,
+    // verbatim, on every status response.
+    persistence: getPersistenceStatus(),
     positions: Object.values(bookPositions),
     trades: deskTrades.slice(0, 20),
     checkLogs: deskCheckLogs.slice(0, 25),
@@ -970,4 +1236,10 @@ export function resetTradingDesk() {
   deskTrades = [];
   deskCheckLogs = [];
   deskEvents = ['Trading desk reset: empty book, default configuration'];
+  // Phase 7: the ledger book is cleared in the same motion (audit tables —
+  // verification reports, AI decisions, observations, daily reports, risk
+  // events — are history and survive a desk reset by design).
+  enqueuePersist((repo) => repo.clearBook());
+  const snapshot = currentConfig;
+  enqueuePersist((repo) => repo.saveConfigSnapshot(snapshot));
 }

@@ -150,19 +150,31 @@ function fillEvent(pos: ExitPositionState, fill: ExitFill, cfg: TradingConfig): 
  *   3. take-profit ladder step (fraction of ORIGINAL qty), arms trailing
  *   4. trailing stop (only after a ladder step)  -> sell everything
  *   5. time stop (hoursOpen, never reached timeStopMinPct) -> sell everything
+ *
+ * Phase 6 addition — `opts.maxSellQty`: a liquidity constraint on this
+ * evaluation's fill (the pool cannot absorb more than this many units in one
+ * fill). When the cap binds, the fill is PARTIAL: the un-sold remainder stays
+ * in the position and the rule re-fires on the next evaluation. A capped
+ * ladder fill does NOT advance the ladder step until the step's full
+ * fraction has been sold, and a capped full-exit rule leaves the position
+ * open (never marked closed on a partial fill).
  */
 export function evaluatePositionExits(
   pos: ExitPositionState,
   cfg: TradingConfig,
+  opts?: { maxSellQty?: number },
 ): ExitEvaluation {
   const fills: ExitFill[] = [];
   const events: string[] = [];
-  const fire = (qty: number, reason: string): void => {
-    const fill = executeSell(pos, qty, reason, cfg);
+  const fire = (qty: number, reason: string): number => {
+    const capped = opts?.maxSellQty !== undefined ? Math.min(qty, Math.max(0, opts.maxSellQty)) : qty;
+    const fill = executeSell(pos, capped, reason, cfg);
     if (fill) {
       fills.push(fill);
-      events.push(fillEvent(pos, fill, cfg));
+      events.push(fillEvent(pos, fill, cfg) + (capped < qty ? ' (liquidity-capped partial fill)' : ''));
+      return fill.qty;
     }
+    return 0;
   };
 
   // Rule 1: Liquidity pulled from entry: IMMEDIATE OUT, beats all rules.
@@ -177,13 +189,18 @@ export function evaluatePositionExits(
     return { fills, events, closed: fills.some((f) => f.isClose) };
   }
 
-  // Rule 3: Take-profit ladder on ORIGINAL quantity.
+  // Rule 3: Take-profit ladder on ORIGINAL quantity. A liquidity-capped
+  // partial fill does not advance the step — the remainder of this step's
+  // fraction is retried on the next evaluation.
   const ladder = cfg.exit.ladder;
   if (pos.steps < ladder.length && pos.pnlPct >= ladder[pos.steps][0]) {
     const [targetPct, sellFrac] = ladder[pos.steps];
-    fire(pos.qty0 * sellFrac, `take_profit_${targetPct}`);
-    pos.steps += 1;
-    pos.trailingArmed = pos.steps > 0;
+    const want = pos.qty0 * sellFrac;
+    const sold = fire(want, `take_profit_${targetPct}`);
+    if (sold >= want - 1e-9) {
+      pos.steps += 1;
+      pos.trailingArmed = pos.steps > 0;
+    }
     return { fills, events, closed: fills.some((f) => f.isClose) };
   }
 

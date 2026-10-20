@@ -270,6 +270,12 @@ export interface OpenPosition {
   costBasisUsd?: number;
   realizedPnlUsd?: number;
   feesPaidUsd?: number;
+  /** Phase 7 ledger identity: the positions.id UUID assigned at open and the
+   *  count of exit fills recorded so far. Together they derive every exit
+   *  fill's idempotency key (`fill:exit:{id}:{fillSeq}`), so a replayed write
+   *  unit can never double-apply a fill. */
+  id?: string;
+  fillSeq?: number;
 }
 
 export interface TradeRecord {
