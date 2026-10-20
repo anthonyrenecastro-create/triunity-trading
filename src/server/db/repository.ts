@@ -168,6 +168,105 @@ export interface StoredBacktestRun {
   notes: string[];
 }
 
+// --- Phase 8 dashboard/audit read records ---------------------------------
+// Read-only projections over the ledger tables (postgres) or the in-process
+// stores (ephemeral). They exist so the operations dashboard renders exactly
+// what was recorded — the UI never reconstructs history from the live book.
+
+export interface DiscoveryRecord {
+  id: number;
+  mint: string;
+  symbol: string | null;
+  source: string;
+  discoveredAt: string;
+  provenance: string | null;
+  /** Latest recorded market observation for the mint, when one exists. */
+  latestObservation: {
+    provider: string;
+    priceUsd: number | null;
+    liquidityUsd: number | null;
+    observedAt: string;
+    freshness: string;
+  } | null;
+  /** Latest recorded check outcome for the mint, when one exists. */
+  lastCheck: { verdict: string; stage: string; at: string; synthetic: boolean } | null;
+}
+
+export interface DailyReportRecord {
+  day: string;
+  report: unknown;
+  generatedAt: string;
+}
+
+export interface OrderRecord {
+  id: string;
+  seq: number;
+  mint: string;
+  symbol: string | null;
+  side: 'buy' | 'sell';
+  /** Buys: 'entry' (simulated paper) | 'live_entry' (user-confirmed real
+   *  fill). Sells: 'exit' (rule-driven) | 'manual'. The kind is the
+   *  ledger-level separation between simulated and real fills. */
+  kind: string;
+  status: string;
+  reason: string | null;
+  requestedUsd: number | null;
+  requestedQty: number | null;
+  verificationReportId: string | null;
+  configVersion: string | null;
+  configHash: string | null;
+  createdAt: string;
+}
+
+export interface FillRecord {
+  id: string;
+  seq: number;
+  orderId: string;
+  /** Kind of the parent order ('entry' | 'live_entry' | 'exit' | 'manual'). */
+  orderKind: string;
+  mint: string;
+  symbol: string | null;
+  qty: number;
+  price: number;
+  fillPrice: number;
+  grossUsd: number;
+  feeUsd: number;
+  netUsd: number;
+  costReleasedUsd: number;
+  realizedPnlUsd: number;
+  fractionOfOriginal: number;
+  isClose: boolean;
+  slippageExceeded: boolean;
+  reason: string;
+  createdAt: string;
+}
+
+export interface ConfigSnapshotRecord {
+  version: string;
+  hash: string;
+  savedAt: string;
+  body: TradingConfig;
+}
+
+export interface DecisionSummaryRecord {
+  id: string;
+  verificationReportId: string | null;
+  mint: string;
+  runAt: string;
+  provider: string | null;
+  synthetic: boolean;
+  recommendation: PipelineRun['recommendation'];
+  configVersion: string;
+  configHash: string;
+}
+
+export interface DecisionDetailRecord extends DecisionSummaryRecord {
+  stages: PipelineRun['stages'];
+  intelligence: PipelineRun['intelligence'];
+  /** The verification report recorded alongside the decision, when stored. */
+  report: VerificationReport | null;
+}
+
 export interface BookRepository {
   readonly mode: 'postgres' | 'ephemeral';
   migrate(): Promise<{ applied: string[]; alreadyApplied: string[] }>;
@@ -188,7 +287,16 @@ export interface BookRepository {
   listBacktestRuns(limit?: number): Promise<Array<Omit<StoredBacktestRun, 'fills' | 'equityCurve'>>>;
   /** Phase 9: read back recent risk events (alerts live here as
    *  kind = 'alert:<kind>' rows alongside guard/stop events). */
-  listRiskEvents(limit?: number): Promise<RiskEventRecord[]>;
+  listRiskEvents(limit?: number, mint?: string): Promise<RiskEventRecord[]>;
+  /** Phase 8 dashboard/audit reads: read-only listings over the recorded
+   *  ledger (postgres) or the in-process stores (ephemeral). */
+  listDiscoveries(opts?: { mint?: string; limit?: number }): Promise<DiscoveryRecord[]>;
+  listDailyReports(limit?: number): Promise<DailyReportRecord[]>;
+  listOrders(opts?: { mint?: string; limit?: number }): Promise<OrderRecord[]>;
+  listFills(opts?: { mint?: string; limit?: number }): Promise<FillRecord[]>;
+  listConfigSnapshots(limit?: number): Promise<ConfigSnapshotRecord[]>;
+  listDecisions(opts?: { mint?: string; limit?: number }): Promise<DecisionSummaryRecord[]>;
+  getDecision(id: string): Promise<DecisionDetailRecord | null>;
   /** Phase 9 job_runs: claim one run row by idempotency key. Exactly one
    *  claimant wins; everyone else gets { claimed: false }. This is the
    *  scheduler's mutual-exclusion primitive. */
@@ -207,6 +315,7 @@ export interface BookRepository {
 }
 
 const num = (v: unknown): number => (v === null || v === undefined ? 0 : Number(v));
+const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const fmtTime = (d: Date): string => d.toISOString().replace('T', ' ').slice(0, 16);
 
 // --- PostgreSQL implementation --------------------------------------------
@@ -599,10 +708,12 @@ export class PgBookRepository implements BookRepository {
     }));
   }
 
-  async listRiskEvents(limit = 50): Promise<RiskEventRecord[]> {
+  async listRiskEvents(limit = 50, mint?: string): Promise<RiskEventRecord[]> {
     const res = await this.pool.query(
-      `SELECT id, occurred_at, kind, mint, detail, data FROM risk_events ORDER BY id DESC LIMIT $1`,
-      [limit],
+      `SELECT id, occurred_at, kind, mint, detail, data FROM risk_events
+        WHERE ($2::text IS NULL OR mint = $2)
+        ORDER BY id DESC LIMIT $1`,
+      [limit, mint ?? null],
     );
     return res.rows.map((r) => ({
       id: Number(r.id),
@@ -612,6 +723,197 @@ export class PgBookRepository implements BookRepository {
       detail: r.detail,
       data: r.data ?? {},
     }));
+  }
+
+  async listDiscoveries(opts?: { mint?: string; limit?: number }): Promise<DiscoveryRecord[]> {
+    const limit = opts?.limit ?? 50;
+    const res = await this.pool.query(
+      `SELECT d.id, d.mint, d.symbol, d.source, d.discovered_at, d.provenance,
+              o.provider AS obs_provider, o.price_usd AS obs_price, o.liquidity_usd AS obs_liq,
+              o.observed_at AS obs_at, o.freshness AS obs_freshness,
+              c.verdict AS check_verdict, c.stage AS check_stage, c.logged_at AS check_at,
+              c.synthetic AS check_synthetic
+         FROM token_discoveries d
+         LEFT JOIN LATERAL (
+           SELECT provider, price_usd, liquidity_usd, observed_at, freshness
+             FROM market_observations
+            WHERE subject = d.mint
+            ORDER BY observed_at DESC, id DESC
+            LIMIT 1
+         ) o ON true
+         LEFT JOIN LATERAL (
+           SELECT verdict, stage, logged_at, synthetic
+             FROM check_logs
+            WHERE mint = d.mint
+            ORDER BY id DESC
+            LIMIT 1
+         ) c ON true
+        WHERE ($1::text IS NULL OR d.mint = $1)
+        ORDER BY d.discovered_at DESC, d.id DESC
+        LIMIT $2`,
+      [opts?.mint ?? null, limit],
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.id),
+      mint: r.mint,
+      symbol: r.symbol ?? null,
+      source: r.source,
+      discoveredAt: new Date(r.discovered_at).toISOString(),
+      provenance: r.provenance ?? null,
+      latestObservation: r.obs_at
+        ? {
+            provider: r.obs_provider,
+            priceUsd: numOrNull(r.obs_price),
+            liquidityUsd: numOrNull(r.obs_liq),
+            observedAt: new Date(r.obs_at).toISOString(),
+            freshness: r.obs_freshness,
+          }
+        : null,
+      lastCheck: r.check_verdict
+        ? {
+            verdict: r.check_verdict,
+            stage: r.check_stage,
+            at: new Date(r.check_at).toISOString(),
+            synthetic: r.check_synthetic === true,
+          }
+        : null,
+    }));
+  }
+
+  async listDailyReports(limit = 30): Promise<DailyReportRecord[]> {
+    const res = await this.pool.query(
+      `SELECT day, report, generated_at FROM daily_reports ORDER BY day DESC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => ({
+      day: r.day,
+      report: r.report,
+      generatedAt: new Date(r.generated_at).toISOString(),
+    }));
+  }
+
+  async listOrders(opts?: { mint?: string; limit?: number }): Promise<OrderRecord[]> {
+    const limit = opts?.limit ?? 100;
+    const res = await this.pool.query(
+      `SELECT * FROM paper_orders
+        WHERE ($1::text IS NULL OR mint = $1)
+        ORDER BY seq DESC LIMIT $2`,
+      [opts?.mint ?? null, limit],
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      seq: Number(r.seq),
+      mint: r.mint,
+      symbol: r.symbol ?? null,
+      side: r.side,
+      kind: r.kind,
+      status: r.status,
+      reason: r.reason ?? null,
+      requestedUsd: numOrNull(r.requested_usd),
+      requestedQty: numOrNull(r.requested_qty),
+      verificationReportId: r.verification_report_id ?? null,
+      configVersion: r.config_version ?? null,
+      configHash: r.config_hash ?? null,
+      createdAt: new Date(r.created_at).toISOString(),
+    }));
+  }
+
+  async listFills(opts?: { mint?: string; limit?: number }): Promise<FillRecord[]> {
+    const limit = opts?.limit ?? 100;
+    const res = await this.pool.query(
+      `SELECT f.*, o.kind AS order_kind
+         FROM paper_fills f
+         JOIN paper_orders o ON o.id = f.order_id
+        WHERE ($1::text IS NULL OR f.mint = $1)
+        ORDER BY f.seq DESC LIMIT $2`,
+      [opts?.mint ?? null, limit],
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      seq: Number(r.seq),
+      orderId: r.order_id,
+      orderKind: r.order_kind,
+      mint: r.mint,
+      symbol: r.symbol ?? null,
+      qty: num(r.qty),
+      price: num(r.price),
+      fillPrice: num(r.fill_price),
+      grossUsd: num(r.gross_usd),
+      feeUsd: num(r.fee_usd),
+      netUsd: num(r.net_usd),
+      costReleasedUsd: num(r.cost_released_usd),
+      realizedPnlUsd: num(r.realized_pnl_usd),
+      fractionOfOriginal: num(r.fraction_of_original),
+      isClose: r.is_close === true,
+      slippageExceeded: r.slippage_exceeded === true,
+      reason: r.reason,
+      createdAt: new Date(r.created_at).toISOString(),
+    }));
+  }
+
+  async listConfigSnapshots(limit = 50): Promise<ConfigSnapshotRecord[]> {
+    const res = await this.pool.query(
+      `SELECT config_version, config_hash, body, saved_at FROM strategy_configs ORDER BY id DESC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => ({
+      version: r.config_version,
+      hash: r.config_hash,
+      savedAt: new Date(r.saved_at).toISOString(),
+      body: r.body,
+    }));
+  }
+
+  async listDecisions(opts?: { mint?: string; limit?: number }): Promise<DecisionSummaryRecord[]> {
+    const limit = opts?.limit ?? 50;
+    const res = await this.pool.query(
+      `SELECT id, verification_report_id, mint, run_at, provider, synthetic, recommendation,
+              config_version, config_hash
+         FROM ai_decisions
+        WHERE ($1::text IS NULL OR mint = $1)
+        ORDER BY run_at DESC, created_at DESC
+        LIMIT $2`,
+      [opts?.mint ?? null, limit],
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      verificationReportId: r.verification_report_id ?? null,
+      mint: r.mint,
+      runAt: new Date(r.run_at).toISOString(),
+      provider: r.provider ?? null,
+      synthetic: r.synthetic === true,
+      recommendation: r.recommendation,
+      configVersion: r.config_version,
+      configHash: r.config_hash,
+    }));
+  }
+
+  async getDecision(id: string): Promise<DecisionDetailRecord | null> {
+    const res = await this.pool.query(
+      `SELECT d.id, d.verification_report_id, d.mint, d.run_at, d.provider, d.synthetic,
+              d.stages, d.intelligence, d.recommendation, d.config_version, d.config_hash,
+              vr.report AS report_json
+         FROM ai_decisions d
+         LEFT JOIN verification_reports vr ON vr.id = d.verification_report_id
+        WHERE d.id = $1`,
+      [id],
+    );
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      verificationReportId: r.verification_report_id ?? null,
+      mint: r.mint,
+      runAt: new Date(r.run_at).toISOString(),
+      provider: r.provider ?? null,
+      synthetic: r.synthetic === true,
+      recommendation: r.recommendation,
+      configVersion: r.config_version,
+      configHash: r.config_hash,
+      stages: r.stages ?? [],
+      intelligence: r.intelligence ?? null,
+      report: r.report_json ?? null,
+    };
   }
 
   async claimJobRun(input: {
@@ -686,6 +988,22 @@ export class MemoryBookRepository implements BookRepository {
   private readonly riskEvents: RiskEventRecord[] = [];
   private readonly jobRuns = new Map<string, JobRunRecord>();
   private riskEventSeq = 0;
+  // Phase 8: the dashboard/audit listings are also kept in-process (same
+  // honesty rule as above — process-local only, labeled ephemeral by the
+  // status surface). Idempotency keys are tracked so a replayed write unit
+  // reports { applied: false } exactly like the PostgreSQL ledger.
+  private readonly discoveries: DiscoveryRecord[] = [];
+  private discoverySeq = 0;
+  private readonly latestObservations = new Map<string, NonNullable<DiscoveryRecord['latestObservation']>>();
+  private readonly lastChecks = new Map<string, NonNullable<DiscoveryRecord['lastCheck']>>();
+  private readonly dailyReports = new Map<string, DailyReportRecord>();
+  private readonly configSnapshots: ConfigSnapshotRecord[] = [];
+  private readonly orders: OrderRecord[] = [];
+  private readonly fills: FillRecord[] = [];
+  private orderSeq = 0;
+  private fillSeq = 0;
+  private readonly appliedIdempotencyKeys = new Set<string>();
+  private readonly decisions = new Map<string, DecisionDetailRecord>();
 
   async migrate(): Promise<{ applied: string[]; alreadyApplied: string[] }> {
     return { applied: [], alreadyApplied: [] };
@@ -698,16 +1016,154 @@ export class MemoryBookRepository implements BookRepository {
   }
   async clearBook(): Promise<void> {
     this.backtests.clear();
+    // Mirror the PostgreSQL clearBook: fills/orders are book state and go;
+    // audit records (decisions, daily reports, discoveries, risk events)
+    // are history and survive a desk reset.
+    this.orders.length = 0;
+    this.fills.length = 0;
   }
-  async recordCheckOutcome(): Promise<void> { /* ephemeral sink */ }
-  async recordOpen(): Promise<{ applied: boolean }> {
+  async recordCheckOutcome(input: CheckOutcomeInput): Promise<void> {
+    const log = input.checkLog;
+    this.lastChecks.set(log.mint, {
+      verdict: log.verdict,
+      stage: log.stage,
+      at: log.time,
+      synthetic: log.synthetic === true,
+    });
+    if (input.run) {
+      const id = randomUUID();
+      this.decisions.set(id, {
+        id,
+        verificationReportId: input.reportId,
+        mint: input.run.mint,
+        runAt: input.run.runAt,
+        provider: input.run.intelligence?.provider ?? null,
+        synthetic: input.run.synthetic,
+        recommendation: input.run.recommendation,
+        configVersion: input.run.configVersion,
+        configHash: input.run.configHash,
+        stages: input.run.stages,
+        intelligence: input.run.intelligence,
+        report: input.report,
+      });
+    }
+  }
+  async recordOpen(input: OpenPositionInput): Promise<{ applied: boolean }> {
+    if (this.appliedIdempotencyKeys.has(input.orderIdempotencyKey)) return { applied: false };
+    this.appliedIdempotencyKeys.add(input.orderIdempotencyKey);
+    this.appliedIdempotencyKeys.add(input.fillIdempotencyKey);
+    const kind = input.origin === 'live-assisted' ? 'live_entry' : 'entry';
+    const reason = input.origin === 'live-assisted'
+      ? `live-assisted confirmed fill (tx ${input.externalTxRef ?? 'n/a'})`
+      : 'entry';
+    const now = new Date().toISOString();
+    this.orders.unshift({
+      id: input.orderId,
+      seq: ++this.orderSeq,
+      mint: input.position.mint,
+      symbol: input.position.symbol,
+      side: 'buy',
+      kind,
+      status: 'filled',
+      reason,
+      requestedUsd: input.ticketUsd,
+      requestedQty: input.entryFill.qty,
+      verificationReportId: input.verificationReportId,
+      configVersion: input.configVersion,
+      configHash: input.configHash,
+      createdAt: now,
+    });
+    const f = input.entryFill;
+    this.fills.unshift({
+      id: randomUUID(),
+      seq: ++this.fillSeq,
+      orderId: input.orderId,
+      orderKind: kind,
+      mint: input.position.mint,
+      symbol: input.position.symbol,
+      qty: f.qty,
+      price: f.price,
+      fillPrice: f.fillPrice,
+      grossUsd: f.grossUsd,
+      feeUsd: f.feeUsd,
+      netUsd: f.netUsd,
+      costReleasedUsd: 0,
+      realizedPnlUsd: 0,
+      fractionOfOriginal: 1,
+      isClose: false,
+      slippageExceeded: false,
+      reason,
+      createdAt: now,
+    });
     return { applied: true };
   }
-  async recordExitFill(): Promise<{ applied: boolean }> {
+  async recordExitFill(input: ExitFillInput): Promise<{ applied: boolean }> {
+    if (this.appliedIdempotencyKeys.has(input.orderIdempotencyKey)) return { applied: false };
+    this.appliedIdempotencyKeys.add(input.orderIdempotencyKey);
+    this.appliedIdempotencyKeys.add(input.fillIdempotencyKey);
+    const now = new Date().toISOString();
+    const f = input.fill;
+    this.orders.unshift({
+      id: input.orderId,
+      seq: ++this.orderSeq,
+      mint: input.position.mint,
+      symbol: input.position.symbol,
+      side: 'sell',
+      kind: input.kind,
+      status: 'filled',
+      reason: f.reason,
+      requestedUsd: null,
+      requestedQty: f.qty,
+      verificationReportId: null,
+      configVersion: input.configVersion,
+      configHash: input.configHash,
+      createdAt: now,
+    });
+    this.fills.unshift({
+      id: input.fillId,
+      seq: ++this.fillSeq,
+      orderId: input.orderId,
+      orderKind: input.kind,
+      mint: input.position.mint,
+      symbol: input.position.symbol,
+      qty: f.qty,
+      price: f.price,
+      fillPrice: f.fillPrice,
+      grossUsd: f.grossUsd,
+      feeUsd: f.feeUsd,
+      netUsd: f.netUsd,
+      costReleasedUsd: f.costReleasedUsd,
+      realizedPnlUsd: f.realizedPnlUsd,
+      fractionOfOriginal: f.fractionOfOriginal,
+      isClose: f.isClose,
+      slippageExceeded: f.slippageExceeded,
+      reason: f.reason,
+      createdAt: now,
+    });
     return { applied: true };
   }
-  async recordObservation(): Promise<void> { /* ephemeral sink */ }
-  async recordDiscovery(): Promise<void> { /* ephemeral sink */ }
+  async recordObservation(input: ObservationInput): Promise<void> {
+    this.latestObservations.set(input.subject, {
+      provider: input.provider,
+      priceUsd: input.priceUsd,
+      liquidityUsd: input.liquidityUsd,
+      observedAt: new Date(input.observedAtMs).toISOString(),
+      freshness: input.freshness,
+    });
+  }
+  async recordDiscovery(input: { mint: string; symbol: string | null; source: string; provenance?: string }): Promise<void> {
+    this.discoveries.unshift({
+      id: ++this.discoverySeq,
+      mint: input.mint,
+      symbol: input.symbol,
+      source: input.source,
+      discoveredAt: new Date().toISOString(),
+      provenance: input.provenance ?? null,
+      latestObservation: null,
+      lastCheck: null,
+    });
+    if (this.discoveries.length > 500) this.discoveries.length = 500;
+  }
   async recordRiskEvent(input: { kind: string; mint?: string | null; detail: string; data?: Record<string, unknown> }): Promise<void> {
     this.riskEvents.unshift({
       id: ++this.riskEventSeq,
@@ -720,8 +1176,19 @@ export class MemoryBookRepository implements BookRepository {
     if (this.riskEvents.length > 500) this.riskEvents.length = 500;
   }
   async recordError(): Promise<void> { /* ephemeral sink */ }
-  async saveConfigSnapshot(): Promise<void> { /* ephemeral sink */ }
-  async saveDailyReport(): Promise<void> { /* ephemeral sink */ }
+  async saveConfigSnapshot(config: TradingConfig): Promise<void> {
+    const key = `${config.configVersion}:${config.configHash}`;
+    if (this.configSnapshots.some((s) => `${s.version}:${s.hash}` === key)) return;
+    this.configSnapshots.unshift({
+      version: config.configVersion,
+      hash: config.configHash,
+      savedAt: new Date().toISOString(),
+      body: structuredClone(config),
+    });
+  }
+  async saveDailyReport(day: string, report: unknown): Promise<void> {
+    this.dailyReports.set(day, { day, report, generatedAt: new Date().toISOString() });
+  }
 
   async recordBacktestRun(run: StoredBacktestRun): Promise<void> {
     this.backtests.set(run.id, run);
@@ -736,8 +1203,64 @@ export class MemoryBookRepository implements BookRepository {
       .map(({ fills: _f, equityCurve: _e, ...rest }) => rest);
   }
 
-  async listRiskEvents(limit = 50): Promise<RiskEventRecord[]> {
-    return this.riskEvents.slice(0, limit).map((e) => ({ ...e }));
+  async listRiskEvents(limit = 50, mint?: string): Promise<RiskEventRecord[]> {
+    return this.riskEvents
+      .filter((e) => !mint || e.mint === mint)
+      .slice(0, limit)
+      .map((e) => ({ ...e }));
+  }
+
+  async listDiscoveries(opts?: { mint?: string; limit?: number }): Promise<DiscoveryRecord[]> {
+    const limit = opts?.limit ?? 50;
+    return this.discoveries
+      .filter((d) => !opts?.mint || d.mint === opts.mint)
+      .slice(0, limit)
+      .map((d) => ({
+        ...d,
+        latestObservation: this.latestObservations.get(d.mint) ?? null,
+        lastCheck: this.lastChecks.get(d.mint) ?? null,
+      }));
+  }
+
+  async listDailyReports(limit = 30): Promise<DailyReportRecord[]> {
+    return [...this.dailyReports.values()]
+      .sort((a, b) => (a.day < b.day ? 1 : -1))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
+  }
+
+  async listOrders(opts?: { mint?: string; limit?: number }): Promise<OrderRecord[]> {
+    const limit = opts?.limit ?? 100;
+    return this.orders
+      .filter((o) => !opts?.mint || o.mint === opts.mint)
+      .slice(0, limit)
+      .map((o) => ({ ...o }));
+  }
+
+  async listFills(opts?: { mint?: string; limit?: number }): Promise<FillRecord[]> {
+    const limit = opts?.limit ?? 100;
+    return this.fills
+      .filter((f) => !opts?.mint || f.mint === opts.mint)
+      .slice(0, limit)
+      .map((f) => ({ ...f }));
+  }
+
+  async listConfigSnapshots(limit = 50): Promise<ConfigSnapshotRecord[]> {
+    return this.configSnapshots.slice(0, limit).map((s) => ({ ...s }));
+  }
+
+  async listDecisions(opts?: { mint?: string; limit?: number }): Promise<DecisionSummaryRecord[]> {
+    const limit = opts?.limit ?? 50;
+    return [...this.decisions.values()]
+      .filter((d) => !opts?.mint || d.mint === opts.mint)
+      .sort((a, b) => (a.runAt < b.runAt ? 1 : -1))
+      .slice(0, limit)
+      .map(({ stages: _s, intelligence: _i, report: _r, ...summary }) => summary);
+  }
+
+  async getDecision(id: string): Promise<DecisionDetailRecord | null> {
+    const d = this.decisions.get(id);
+    return d ? { ...d } : null;
   }
 
   async claimJobRun(input: {

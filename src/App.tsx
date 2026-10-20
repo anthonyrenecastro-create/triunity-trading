@@ -19,6 +19,8 @@ import { ChatSorterMemory } from './components/ChatSorterMemory';
 import { TriunityChat } from './components/TriunityChat';
 import { FinanceVolatilityChart } from './components/FinanceVolatilityChart';
 import { ArchitectureModal } from './components/ArchitectureModal';
+import { DeskConsole } from './components/console/DeskConsole';
+import { getApiToken } from './lib/api';
 import {
   MessageSquare,
   Sliders,
@@ -30,7 +32,16 @@ import {
   ChevronRight,
   Sparkles,
   TrendingUp,
+  CandlestickChart,
 } from 'lucide-react';
+
+// When desk API authentication is configured, the chat/memory endpoints
+// require the same bearer token the desk console stores (localStorage).
+// Open endpoints (/api/health, /api/feeds) ignore the header.
+function authHeaders(): Record<string, string> {
+  const token = getApiToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 export default function App() {
   // 1. Euler Governor State: e^{ix} = cos(x) + i*sin(x)
@@ -90,7 +101,8 @@ export default function App() {
   const [hasGeminiKey, setHasGeminiKey] = useState(false);
 
   // View state: 'chat' (conversational view) vs 'instruments' (inspect backend math)
-  const [activeTab, setActiveTab] = useState<'chat' | 'instruments' | 'feeds' | 'memory'>('chat');
+  // vs 'desk' (Phase 8 operations console for the trading desk)
+  const [activeTab, setActiveTab] = useState<'chat' | 'instruments' | 'feeds' | 'memory' | 'desk'>('chat');
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   // Fetch initial system status
@@ -100,7 +112,7 @@ export default function App() {
         const [healthRes, feedsRes, memRes] = await Promise.all([
           fetch('/api/health'),
           fetch('/api/feeds'),
-          fetch('/api/memory'),
+          fetch('/api/memory', { headers: authHeaders() }),
         ]);
 
         if (healthRes.ok) {
@@ -165,13 +177,13 @@ export default function App() {
     try {
       const res = await fetch('/api/feeds/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ type, item }),
       });
       if (res.ok) {
         const data = await res.json();
         if (data.feeds) setFeeds(data.feeds);
-        const mRes = await fetch('/api/memory');
+        const mRes = await fetch('/api/memory', { headers: authHeaders() });
         if (mRes.ok) {
           const mData = await mRes.json();
           if (mData.l2Summaries) setL2Summaries(mData.l2Summaries);
@@ -204,7 +216,7 @@ export default function App() {
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({
           prompt: promptText,
           manualPhase: eulerState.mode === 'manual' ? eulerState.thetaDeg : undefined,
@@ -248,7 +260,7 @@ export default function App() {
       setChatMessages((prev) => [...prev, assistantMessage]);
 
       // Refresh memory buffers
-      const memRes = await fetch('/api/memory');
+      const memRes = await fetch('/api/memory', { headers: authHeaders() });
       if (memRes.ok) {
         const mData = await memRes.json();
         if (mData.l1Buffer) setL1Buffer(mData.l1Buffer);
@@ -340,6 +352,17 @@ export default function App() {
               >
                 <Database className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Memory</span>
+              </button>
+              <button
+                onClick={() => setActiveTab('desk')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center gap-1.5 cursor-pointer ${
+                  activeTab === 'desk'
+                    ? 'bg-cyan-500 text-slate-950 font-bold shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <CandlestickChart className="w-3.5 h-3.5" />
+                <span>Trading Desk</span>
               </button>
             </div>
 
@@ -460,6 +483,9 @@ export default function App() {
             />
           </div>
         )}
+
+        {/* VIEW 5: TRADING DESK OPERATIONS CONSOLE (PHASE 8) */}
+        {activeTab === 'desk' && <DeskConsole />}
 
         {/* VIEW 4: CHATSORTER 3-TIER MEMORY */}
         {activeTab === 'memory' && (

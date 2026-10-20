@@ -35,6 +35,7 @@ import {
   getJobsStatus, initJobs, jobExists, listJobRuns, pauseJob, resumeJob, triggerJob,
 } from './src/server/jobs/index';
 import { listAlerts } from './src/server/jobs/alerts';
+import { getRepository, getPersistenceStatus } from './src/server/db/persist';
 
 dotenv.config();
 
@@ -504,6 +505,94 @@ app.post('/api/trading/positions/confirm-live', auth.requireOperator, async (req
 app.get('/api/trading/alerts', auth.requireAny, (req: Request, res: Response) => {
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
   res.json({ alerts: listAlerts(limit) });
+});
+
+// Phase 8: operations-dashboard read endpoints over the recorded ledger.
+// These are additive read-only listings: discoveries, persisted daily
+// reports, config snapshots, and the audit trail (decisions, orders, fills,
+// risk events). Every response carries the persistence status so a client
+// can label durability honestly (postgres = durable ledger; ephemeral =
+// process-local records that vanish on restart).
+function auditListQuery(req: Request, defaultLimit: number, maxLimit: number): { mint?: string; limit: number } {
+  const mint = typeof req.query.mint === 'string' && req.query.mint.trim() ? req.query.mint.trim() : undefined;
+  const limit = Math.min(maxLimit, Math.max(1, Number(req.query.limit) || defaultLimit));
+  return { mint, limit };
+}
+
+app.get('/api/trading/discoveries', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { mint, limit } = auditListQuery(req, 50, 200);
+    res.json({ discoveries: await getRepository().listDiscoveries({ mint, limit }), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list discoveries' });
+  }
+});
+
+app.get('/api/trading/reports', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { limit } = auditListQuery(req, 30, 90);
+    res.json({ reports: await getRepository().listDailyReports(limit), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list daily reports' });
+  }
+});
+
+app.get('/api/trading/configs', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { limit } = auditListQuery(req, 50, 100);
+    res.json({ configs: await getRepository().listConfigSnapshots(limit), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list config snapshots' });
+  }
+});
+
+app.get('/api/trading/audit/decisions', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { mint, limit } = auditListQuery(req, 50, 200);
+    res.json({ decisions: await getRepository().listDecisions({ mint, limit }), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list decisions' });
+  }
+});
+
+app.get('/api/trading/audit/decisions/:id', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const decision = await getRepository().getDecision(req.params.id);
+    if (!decision) {
+      res.status(404).json({ error: `decision not found: ${req.params.id}` });
+      return;
+    }
+    res.json({ decision, persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load decision' });
+  }
+});
+
+app.get('/api/trading/audit/orders', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { mint, limit } = auditListQuery(req, 100, 200);
+    res.json({ orders: await getRepository().listOrders({ mint, limit }), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list orders' });
+  }
+});
+
+app.get('/api/trading/audit/fills', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { mint, limit } = auditListQuery(req, 100, 200);
+    res.json({ fills: await getRepository().listFills({ mint, limit }), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list fills' });
+  }
+});
+
+app.get('/api/trading/audit/risk-events', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const { mint, limit } = auditListQuery(req, 50, 200);
+    res.json({ riskEvents: await getRepository().listRiskEvents(limit, mint), persistence: getPersistenceStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list risk events' });
+  }
 });
 
 // Phase 9: job control (operator only). The scheduler runs only when
