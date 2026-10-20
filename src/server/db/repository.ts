@@ -78,6 +78,39 @@ export interface OpenPositionInput {
   configVersion: string;
   configHash: string;
   snapshot: SnapshotInput;
+  /** Phase 10: how this position came to exist. 'paper' (default) is a
+   *  simulated fill recorded by the desk itself. 'live-assisted' is a REAL
+   *  fill the user executed in their own wallet and confirmed with verified
+   *  details — recorded under a distinct order kind so the ledger can never
+   *  confuse the two. */
+  origin?: 'paper' | 'live-assisted';
+  /** External transaction reference for live-assisted entries (public chain
+   *  signature). Part of the entry's idempotency story: the same tx can be
+   *  confirmed exactly once. */
+  externalTxRef?: string | null;
+}
+
+export interface JobRunRecord {
+  id: string;
+  jobName: string;
+  idempotencyKey: string;
+  trigger: 'scheduled' | 'manual' | 'retry';
+  scheduledFor: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  status: 'running' | 'succeeded' | 'failed' | 'skipped';
+  attempts: number;
+  detail: Record<string, unknown>;
+  error: string | null;
+}
+
+export interface RiskEventRecord {
+  id: number;
+  occurredAt: string;
+  kind: string;
+  mint: string | null;
+  detail: string;
+  data: Record<string, unknown>;
 }
 
 export interface ExitFillInput {
@@ -153,6 +186,24 @@ export interface BookRepository {
   recordBacktestRun(run: StoredBacktestRun): Promise<void>;
   getBacktestRun(id: string): Promise<StoredBacktestRun | null>;
   listBacktestRuns(limit?: number): Promise<Array<Omit<StoredBacktestRun, 'fills' | 'equityCurve'>>>;
+  /** Phase 9: read back recent risk events (alerts live here as
+   *  kind = 'alert:<kind>' rows alongside guard/stop events). */
+  listRiskEvents(limit?: number): Promise<RiskEventRecord[]>;
+  /** Phase 9 job_runs: claim one run row by idempotency key. Exactly one
+   *  claimant wins; everyone else gets { claimed: false }. This is the
+   *  scheduler's mutual-exclusion primitive. */
+  claimJobRun(input: {
+    id: string;
+    jobName: string;
+    idempotencyKey: string;
+    trigger: 'scheduled' | 'manual' | 'retry';
+    scheduledFor: string | null;
+  }): Promise<{ claimed: boolean; runId: string }>;
+  finishJobRun(
+    runId: string,
+    outcome: { status: 'succeeded' | 'failed' | 'skipped'; attempts: number; detail?: Record<string, unknown>; error?: string | null },
+  ): Promise<void>;
+  listJobRuns(opts?: { jobName?: string; limit?: number }): Promise<JobRunRecord[]>;
 }
 
 const num = (v: unknown): number => (v === null || v === undefined ? 0 : Number(v));
@@ -333,16 +384,21 @@ export class PgBookRepository implements BookRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // Phase 10: live-assisted entries are REAL user-executed fills and are
+      // recorded under their own order kind so ledger queries can always
+      // separate them from simulated paper fills.
+      const orderKind = input.origin === 'live-assisted' ? 'live_entry' : 'entry';
+      const orderReason = input.origin === 'live-assisted' ? `live-assisted confirmed fill (tx ${input.externalTxRef ?? 'n/a'})` : 'entry';
       const orderRes = await client.query(
         `INSERT INTO paper_orders
            (id, idempotency_key, mint, symbol, side, kind, status, reason, requested_usd, requested_qty,
             verification_report_id, config_version, config_hash)
-         VALUES ($1,$2,$3,$4,'buy','entry','filled','entry',$5,$6,$7,$8,$9)
+         VALUES ($1,$2,$3,$4,'buy',$10,'filled',$11,$5,$6,$7,$8,$9)
          ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
         [
           input.orderId, input.orderIdempotencyKey, input.position.mint, input.position.symbol,
           input.ticketUsd, input.entryFill.qty, input.verificationReportId,
-          input.configVersion, input.configHash,
+          input.configVersion, input.configHash, orderKind, orderReason,
         ],
       );
       if (orderRes.rowCount === 0) {
@@ -355,10 +411,10 @@ export class PgBookRepository implements BookRepository {
         `INSERT INTO paper_fills
            (id, order_id, idempotency_key, mint, symbol, qty, price, fill_price, gross_usd, fee_usd,
             net_usd, cost_released_usd, realized_pnl_usd, fraction_of_original, is_close, slippage_exceeded, reason)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,0,1,false,false,'entry')`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,0,1,false,false,$12)`,
         [
           randomUUID(), input.orderId, input.fillIdempotencyKey, input.position.mint, input.position.symbol,
-          f.qty, f.price, f.fillPrice, f.grossUsd, f.feeUsd, f.netUsd,
+          f.qty, f.price, f.fillPrice, f.grossUsd, f.feeUsd, f.netUsd, orderReason,
         ],
       );
       const p = input.position;
@@ -542,6 +598,75 @@ export class PgBookRepository implements BookRepository {
       notes: r.notes ?? [],
     }));
   }
+
+  async listRiskEvents(limit = 50): Promise<RiskEventRecord[]> {
+    const res = await this.pool.query(
+      `SELECT id, occurred_at, kind, mint, detail, data FROM risk_events ORDER BY id DESC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.id),
+      occurredAt: new Date(r.occurred_at).toISOString(),
+      kind: r.kind,
+      mint: r.mint ?? null,
+      detail: r.detail,
+      data: r.data ?? {},
+    }));
+  }
+
+  async claimJobRun(input: {
+    id: string;
+    jobName: string;
+    idempotencyKey: string;
+    trigger: 'scheduled' | 'manual' | 'retry';
+    scheduledFor: string | null;
+  }): Promise<{ claimed: boolean; runId: string }> {
+    const res = await this.pool.query(
+      `INSERT INTO job_runs (id, job_name, idempotency_key, trigger, scheduled_for, status)
+       VALUES ($1,$2,$3,$4,$5,'running')
+       ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+      [input.id, input.jobName, input.idempotencyKey, input.trigger, input.scheduledFor],
+    );
+    if (res.rowCount && res.rowCount > 0) return { claimed: true, runId: input.id };
+    const existing = await this.pool.query<{ id: string }>(
+      `SELECT id FROM job_runs WHERE idempotency_key = $1`,
+      [input.idempotencyKey],
+    );
+    return { claimed: false, runId: existing.rows[0]?.id ?? input.id };
+  }
+
+  async finishJobRun(
+    runId: string,
+    outcome: { status: 'succeeded' | 'failed' | 'skipped'; attempts: number; detail?: Record<string, unknown>; error?: string | null },
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE job_runs SET status = $2, attempts = $3, detail = $4, error = $5, finished_at = now() WHERE id = $1`,
+      [runId, outcome.status, outcome.attempts, JSON.stringify(outcome.detail ?? {}), outcome.error ?? null],
+    );
+  }
+
+  async listJobRuns(opts?: { jobName?: string; limit?: number }): Promise<JobRunRecord[]> {
+    const limit = opts?.limit ?? 50;
+    const res = opts?.jobName
+      ? await this.pool.query(
+          `SELECT * FROM job_runs WHERE job_name = $1 ORDER BY started_at DESC LIMIT $2`,
+          [opts.jobName, limit],
+        )
+      : await this.pool.query(`SELECT * FROM job_runs ORDER BY started_at DESC LIMIT $1`, [limit]);
+    return res.rows.map((r) => ({
+      id: r.id,
+      jobName: r.job_name,
+      idempotencyKey: r.idempotency_key,
+      trigger: r.trigger,
+      scheduledFor: r.scheduled_for ? new Date(r.scheduled_for).toISOString() : null,
+      startedAt: new Date(r.started_at).toISOString(),
+      finishedAt: r.finished_at ? new Date(r.finished_at).toISOString() : null,
+      status: r.status,
+      attempts: Number(r.attempts),
+      detail: r.detail ?? {},
+      error: r.error ?? null,
+    }));
+  }
 }
 
 // --- Ephemeral implementation ----------------------------------------------
@@ -554,6 +679,13 @@ export class PgBookRepository implements BookRepository {
 export class MemoryBookRepository implements BookRepository {
   readonly mode = 'ephemeral' as const;
   private readonly backtests = new Map<string, StoredBacktestRun>();
+  // Phase 9/10: risk events and job runs are kept in-process so the alerts
+  // and jobs surfaces work in ephemeral mode as well. Still NOT durable —
+  // they vanish on restart, exactly like the rest of ephemeral state, and
+  // the persistence status says so.
+  private readonly riskEvents: RiskEventRecord[] = [];
+  private readonly jobRuns = new Map<string, JobRunRecord>();
+  private riskEventSeq = 0;
 
   async migrate(): Promise<{ applied: string[]; alreadyApplied: string[] }> {
     return { applied: [], alreadyApplied: [] };
@@ -576,7 +708,17 @@ export class MemoryBookRepository implements BookRepository {
   }
   async recordObservation(): Promise<void> { /* ephemeral sink */ }
   async recordDiscovery(): Promise<void> { /* ephemeral sink */ }
-  async recordRiskEvent(): Promise<void> { /* ephemeral sink */ }
+  async recordRiskEvent(input: { kind: string; mint?: string | null; detail: string; data?: Record<string, unknown> }): Promise<void> {
+    this.riskEvents.unshift({
+      id: ++this.riskEventSeq,
+      occurredAt: new Date().toISOString(),
+      kind: input.kind,
+      mint: input.mint ?? null,
+      detail: input.detail,
+      data: input.data ?? {},
+    });
+    if (this.riskEvents.length > 500) this.riskEvents.length = 500;
+  }
   async recordError(): Promise<void> { /* ephemeral sink */ }
   async saveConfigSnapshot(): Promise<void> { /* ephemeral sink */ }
   async saveDailyReport(): Promise<void> { /* ephemeral sink */ }
@@ -592,5 +734,58 @@ export class MemoryBookRepository implements BookRepository {
       .slice(-limit)
       .reverse()
       .map(({ fills: _f, equityCurve: _e, ...rest }) => rest);
+  }
+
+  async listRiskEvents(limit = 50): Promise<RiskEventRecord[]> {
+    return this.riskEvents.slice(0, limit).map((e) => ({ ...e }));
+  }
+
+  async claimJobRun(input: {
+    id: string;
+    jobName: string;
+    idempotencyKey: string;
+    trigger: 'scheduled' | 'manual' | 'retry';
+    scheduledFor: string | null;
+  }): Promise<{ claimed: boolean; runId: string }> {
+    for (const run of this.jobRuns.values()) {
+      if (run.idempotencyKey === input.idempotencyKey) return { claimed: false, runId: run.id };
+    }
+    const record: JobRunRecord = {
+      id: input.id,
+      jobName: input.jobName,
+      idempotencyKey: input.idempotencyKey,
+      trigger: input.trigger,
+      scheduledFor: input.scheduledFor,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      status: 'running',
+      attempts: 0,
+      detail: {},
+      error: null,
+    };
+    this.jobRuns.set(record.id, record);
+    return { claimed: true, runId: record.id };
+  }
+
+  async finishJobRun(
+    runId: string,
+    outcome: { status: 'succeeded' | 'failed' | 'skipped'; attempts: number; detail?: Record<string, unknown>; error?: string | null },
+  ): Promise<void> {
+    const run = this.jobRuns.get(runId);
+    if (!run) return;
+    run.status = outcome.status;
+    run.attempts = outcome.attempts;
+    run.detail = outcome.detail ?? {};
+    run.error = outcome.error ?? null;
+    run.finishedAt = new Date().toISOString();
+  }
+
+  async listJobRuns(opts?: { jobName?: string; limit?: number }): Promise<JobRunRecord[]> {
+    const limit = opts?.limit ?? 50;
+    return [...this.jobRuns.values()]
+      .filter((r) => !opts?.jobName || r.jobName === opts.jobName)
+      .sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
   }
 }

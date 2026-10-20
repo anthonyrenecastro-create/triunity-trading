@@ -213,6 +213,15 @@ export interface TokenAuditResult {
   /** Risk-governor config identity that produced this result (Phase 4). */
   configVersion?: string;
   configHash?: string;
+  /** Phase 10: the desk mode the check ran under, and what execution (if
+   *  any) the desk performed on a BUY verdict:
+   *    'paper-order'           — a simulated position was opened (paper mode)
+   *    'research-only'         — no order of any kind (research mode)
+   *    'live-assisted-pending' — recommendation only; a position is recorded
+   *                              solely from a user-confirmed verified fill
+   *    'none'                  — verdict was not BUY, or desk limits blocked */
+  mode?: string;
+  execution?: 'paper-order' | 'research-only' | 'live-assisted-pending' | 'none';
   /** True when the result was produced from a preset synthetic fixture. */
   synthetic?: boolean;
   why?: string;
@@ -276,6 +285,17 @@ export interface OpenPosition {
    *  unit can never double-apply a fill. */
   id?: string;
   fillSeq?: number;
+  /** Phase 10 provenance: 'paper' = simulated by the desk (default);
+   *  'live-assisted' = a real position the user filled in their own wallet
+   *  and confirmed with verified fill details. Rule exits NEVER execute
+   *  fills on live-assisted positions — they raise exit-condition alerts
+   *  and wait for a user-confirmed exit fill. */
+  origin?: 'paper' | 'live-assisted';
+  /** External transaction reference of the confirmed entry fill. */
+  externalTxRef?: string | null;
+  /** Transaction references of confirmed live-assisted exit fills, so a
+   *  re-submitted confirmation is recognized and never double-applied. */
+  liveExitTxRefs?: string[];
 }
 
 export interface TradeRecord {

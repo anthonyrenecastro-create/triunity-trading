@@ -29,6 +29,12 @@ import type { ObservationInput, OpenPositionInput, SnapshotInput } from './db/re
 import { accountEquityUsd, openExposureUsd } from './risk/governor';
 import type { ExitFill } from './risk/exits';
 import type { PipelineRun } from './pipeline/types';
+import {
+  getDeskMode, setDeskMode, describeMode,
+  type DeskMode, type ModeStatus, type ModeTransition,
+} from './security/mode';
+import { defaultAuthStatus, type AuthFailureInfo } from './security/auth';
+import type { ConfirmLiveBody } from './security/validate';
 
 // Phase 4: the desk config is the versioned TradingConfig (version + content
 // hash + risk-governor parameters). DEFAULT_DESK_CONFIG keeps its name for
@@ -68,6 +74,7 @@ export function initTradingEngine(): Promise<void> {
   engineInitPromise = (async () => {
     await initPersistence();
     const repo = getRepository();
+    deskEvents.unshift(`Desk mode: ${describeMode().mode} — ${describeMode().description}`);
     if (repo.mode !== 'postgres') return;
     const book = await repo.loadBook();
     bookPositions = {};
@@ -257,6 +264,49 @@ export { getEmergencyStop };
 // actions, config posts, resets) await this before responding so the ledger
 // write is durable by the time the response is sent.
 export { flushPersistence, getPersistenceStatus };
+
+// --- Phase 10: desk mode + auth audit --------------------------------------
+
+/** Current desk mode status (env default TRIUNITY_MODE, default 'paper'). */
+export function getTradingMode(): ModeStatus {
+  return describeMode();
+}
+
+/**
+ * Change the desk mode (operator action). Every actual transition is
+ * audit-logged as a `mode_transition` risk event; requesting the mode the
+ * desk is already in is a no-op.
+ */
+export function setTradingMode(mode: DeskMode, source: string): { transition: ModeTransition | null; status: ModeStatus } {
+  const transition = setDeskMode(mode, source);
+  if (transition) {
+    deskEvents.unshift(`Desk mode changed: ${transition.from} → ${transition.to} (via ${source}) — ${describeMode().description}`);
+    enqueuePersist((repo) =>
+      repo.recordRiskEvent({
+        kind: 'mode_transition',
+        detail: `Desk mode changed ${transition.from} -> ${transition.to} (via ${source})`,
+        data: { from: transition.from, to: transition.to, source, at: transition.at },
+      }),
+    );
+  }
+  return { transition, status: describeMode() };
+}
+
+/** Audit-log an authentication rejection (wired from the auth middleware). */
+export function recordAuthFailure(info: AuthFailureInfo): void {
+  deskEvents.unshift(`AUTH FAILURE: ${info.method} ${info.path} — ${info.reason} (required scope: ${info.requiredRole})`);
+  enqueuePersist((repo) =>
+    repo.recordRiskEvent({
+      kind: 'auth_failure',
+      detail: `${info.method} ${info.path} rejected: ${info.reason} (required scope: ${info.requiredRole}${info.presentedRole ? `, presented: ${info.presentedRole}` : ''})`,
+      data: {
+        method: info.method, path: info.path, ip: info.ip, reason: info.reason,
+        requiredRole: info.requiredRole, presentedRole: info.presentedRole,
+      },
+    }),
+  );
+  void flushPersistence();
+}
 
 // 02. FACTS RUG FILTER (rugcheck.py: report + fact_kill)
 export interface RawRugcheckData {
@@ -679,6 +729,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
       steps,
       configVersion: currentConfig.configVersion,
       configHash: currentConfig.configHash,
+      mode: getDeskMode(),
+      execution: 'none',
       ...(synthetic ? { synthetic: true } : {}),
     };
     logCheck(result);
@@ -757,6 +809,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
       pipeline: run,
       configVersion: currentConfig.configVersion,
       configHash: currentConfig.configHash,
+      mode: getDeskMode(),
+      execution: 'none',
       ...(synthetic ? { synthetic: true } : {}),
     };
     logCheck(result);
@@ -791,15 +845,33 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
   }
   steps[14].value = `${finalVerdict} (${Math.round(rec.confidence * 100)}% conf)`;
 
-  // 4. FILL OR APPROVAL ACTION (book.py). Pool price/liquidity are known here:
-  //    checks 10–11 cannot PASS without them.
+  // 4. EXECUTION ACTION (book.py) — Phase 10: what a BUY verdict does is
+  //    decided by the desk MODE, enforced here in the engine (never by the
+  //    client):
+  //      research      → recommendation recorded, NO order of any kind;
+  //      live-assisted → recommendation only; a position appears solely via
+  //                      a user-confirmed verified fill (confirmLiveEntry);
+  //      paper         → simulated order + paper accounting (default).
+  //    Pool price/liquidity are known here: checks 10–11 cannot PASS
+  //    without them.
   const price = pool.priceUsd ?? 0;
   const liqUsd = pool.liquidityUsd ?? 0;
   let actionStr = '';
+  let execution: TokenAuditResult['execution'] = 'none';
   let pendingOpen: OpenPositionInput | null = null;
   const reportId = randomUUID();
   if (finalVerdict === 'BUY') {
-    if (currentConfig.paper) {
+    const mode = getDeskMode();
+    if (mode === 'research') {
+      execution = 'research-only';
+      actionStr = `RESEARCH MODE: BUY recommendation for ${pool.symbol || symbol} at $${price} (${Math.round(rec.confidence * 100)}% confidence) — no order placed; research mode records recommendations only.`;
+      deskEvents.unshift(`${pool.symbol || symbol}: ${actionStr}`);
+    } else if (mode === 'live-assisted') {
+      execution = 'live-assisted-pending';
+      actionStr = `LIVE-ASSISTED RECOMMENDATION: BUY ${pool.symbol || symbol} at ~$${price}. The desk does not execute trades. If you execute this in your own wallet, confirm the verified fill (executed price, quantity, transaction reference) via POST /api/trading/positions/confirm-live. No position is recorded until then.`;
+      deskEvents.unshift(`${pool.symbol || symbol}: ${actionStr}`);
+    } else if (currentConfig.paper) {
+      execution = 'paper-order';
       // Phase 4 accounting: entry fee + slippage fold into cost basis so the
       // position's break-even reflects what the fill actually cost.
       const entryCosts = entryCostsUsd(currentConfig.ticketUsd, currentConfig);
@@ -828,6 +900,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
         feesPaidUsd: entryCosts,
         id: positionId,
         fillSeq: 0,
+        origin: 'paper',
+        externalTxRef: null,
       };
 
       // Phase 7: the ledger's entry order + fill for this open. The fill is
@@ -899,6 +973,8 @@ export async function runTokenCheck(mintInput: string, scenarioKey?: string): Pr
     pipeline: run,
     configVersion: currentConfig.configVersion,
     configHash: currentConfig.configHash,
+    mode: getDeskMode(),
+    execution,
     ...(synthetic ? { synthetic: true } : {}),
   };
 
@@ -959,6 +1035,34 @@ function evaluatePositionRules(mint: string, p: OpenPosition, events: string[], 
   }
 }
 
+// Phase 10: exit rules on a LIVE-ASSISTED position are evaluated against a
+// scratch clone and reported as CONDITIONS only. The position is real money
+// in the user's own wallet — the desk must never book a fill that did not
+// happen. Conditions surface as watcher events + `exit_condition` risk
+// events (the Phase 9 alert layer picks them up), and the position changes
+// only when the user confirms the actual executed exit fill.
+function evaluateLiveExitConditions(mint: string, p: OpenPosition, events: string[]): void {
+  ensureAccounting(p);
+  const probe = structuredClone(p);
+  const evaluation = evaluatePositionExits(probe as ExitPositionState, currentConfig);
+  for (const fill of evaluation.fills) {
+    const msg =
+      `${p.symbol}: EXIT CONDITION (${fill.reason}) on live-assisted position — NO fill executed. ` +
+      `Would-be exit: ${fill.qty} tokens @ ~$${fill.fillPrice.toFixed(6)} (est. net $${fill.netUsd.toFixed(2)}). ` +
+      `If you sold in your wallet, confirm the verified exit via POST /api/trading/positions/confirm-live.`;
+    events.push(msg);
+    deskEvents.unshift(msg);
+    enqueuePersist((repo) =>
+      repo.recordRiskEvent({
+        kind: 'exit_condition',
+        mint,
+        detail: msg,
+        data: { reason: fill.reason, qty: fill.qty, estFillPrice: fill.fillPrice, estNetUsd: fill.netUsd, origin: 'live-assisted' },
+      }),
+    );
+  }
+}
+
 // 06. WATCHER CYCLE (watch.py)
 // D1 fixed: prices come ONLY from a live DexScreener re-fetch. If the fetch
 // fails or the pool reports no price, the position is marked STALE — price,
@@ -1005,7 +1109,12 @@ export async function runWatcherCycle(): Promise<string[]> {
     p.unrealizedUsd = Math.round((p.qty * (p.currentPrice - p.entry)) * 100) / 100;
     p.trailingArmed = p.steps > 0;
 
-    evaluatePositionRules(mint, p, events);
+    if (p.origin === 'live-assisted') {
+      // Real position: rules raise exit CONDITIONS, never fills.
+      evaluateLiveExitConditions(mint, p, events);
+    } else {
+      evaluatePositionRules(mint, p, events);
+    }
   }
 
   if (deskEvents.length > 50) deskEvents = deskEvents.slice(0, 50);
@@ -1114,6 +1223,18 @@ export function executeTradeAction(mint: string, action: string, value?: number)
     return { success: false, message: `Position for ${mint} not found in book` };
   }
 
+  // Phase 10: a live-assisted position is a REAL holding. The desk never
+  // executes, simulates, or books fills against it — simulated pump/dump
+  // actions would fabricate prices for a real asset, and a "manual sell"
+  // here would record a sale that never happened. Exits are recorded only
+  // from user-confirmed verified fills.
+  if (p.origin === 'live-assisted') {
+    return {
+      success: false,
+      message: `${p.symbol} is a live-assisted position: the desk never executes or simulates fills on real positions. If you sold in your wallet, confirm the verified exit via POST /api/trading/positions/confirm-live.`,
+    };
+  }
+
   if (action === 'sell_half' || action === 'sell_all') {
     // Manual sells go through the same Phase 4 accounting path as rule exits:
     // slipped fill price, fees, cost-basis release, net realized P&L.
@@ -1179,6 +1300,264 @@ export function executeTradeAction(mint: string, action: string, value?: number)
   return { success: false, message: `Unknown action: ${action}` };
 }
 
+// --- Phase 10: live-assisted confirmed fills --------------------------------
+// The ONLY way a real position enters or leaves the book. The user executes
+// in their own wallet and supplies the verified fill (executed price,
+// quantity, external transaction reference). The desk records it with
+// origin 'live-assisted' and a distinct ledger order kind ('live_entry' /
+// manual exits against it), so real fills can never be confused with paper.
+// Idempotency is anchored on the transaction reference: the same reference
+// can be recorded exactly once, in memory and in the ledger alike.
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+export interface ConfirmLiveResult {
+  success: boolean;
+  message: string;
+  /** True when this call recorded the fill; false on an idempotent replay. */
+  applied?: boolean;
+  position?: OpenPosition;
+}
+
+export async function confirmLiveEntry(input: ConfirmLiveBody): Promise<ConfirmLiveResult> {
+  await initTradingEngine();
+  // Defense in depth (route validation is the first gate): a live fill is
+  // recorded ONLY from explicit verified details — never inferred.
+  if (!input.txRef || !input.txRef.trim()) {
+    return { success: false, message: 'txRef is required: a live-assisted entry is recorded only from an independently verified fill carrying its external transaction reference.' };
+  }
+  if (!(input.priceUsd > 0) || !(input.qty > 0)) {
+    return { success: false, message: 'priceUsd and qty must be positive numbers describing the executed fill.' };
+  }
+  if (getDeskMode() !== 'live-assisted') {
+    return {
+      success: false,
+      message: `Live fill confirmations are accepted only in live-assisted mode (current mode: ${getDeskMode()}). An operator must switch the desk mode first.`,
+    };
+  }
+  const mint = input.mint;
+  const existing = bookPositions[mint];
+  if (existing) {
+    if (existing.origin === 'live-assisted' && existing.externalTxRef === input.txRef) {
+      return {
+        success: true,
+        applied: false,
+        message: `Entry fill ${input.txRef} was already recorded for ${existing.symbol}; nothing was re-applied.`,
+        position: existing,
+      };
+    }
+    return {
+      success: false,
+      message: `A position for ${mint} is already open (${existing.symbol}, origin: ${existing.origin ?? 'paper'}). Close it before confirming a new live entry.`,
+    };
+  }
+
+  const feeUsd = round2(input.feeUsd ?? 0);
+  const grossUsd = round2(input.qty * input.priceUsd);
+
+  // Observation only: a best-effort live quote supplies the position's
+  // liquidity baseline and display symbol. The entry price and quantity come
+  // EXCLUSIVELY from the user's verified fill — never from this quote, and
+  // a failed quote never blocks recording a verified fill (the position is
+  // simply flagged stale until the watcher refreshes it).
+  let liq0 = 0;
+  let symbol = input.symbol?.trim() || mint.slice(0, 6).toUpperCase();
+  let quoteSeen = false;
+  try {
+    const quote = await fetchDexscreenerQuote(mint);
+    quoteSeen = quote.priceUsd !== null;
+    if (quote.liquidityUsd !== null) liq0 = quote.liquidityUsd;
+    if (quote.record.data?.pool?.symbol) symbol = quote.record.data.pool.symbol;
+    enqueuePersist((repo) => repo.recordObservation(observationFromDex(quote.record)));
+  } catch {
+    /* best-effort observation; the verified fill is the record */
+  }
+
+  const positionId = randomUUID();
+  const filledAtMs = input.filledAt ? Date.parse(input.filledAt) : NaN;
+  const position: OpenPosition = {
+    mint,
+    symbol,
+    entry: input.priceUsd,
+    qty0: input.qty,
+    qty: input.qty,
+    peak: input.priceUsd,
+    liq0,
+    opened: Number.isFinite(filledAtMs) ? filledAtMs : Date.now(),
+    steps: 0,
+    currentPrice: input.priceUsd,
+    currentLiqUsd: liq0,
+    pnlPct: 0,
+    unrealizedUsd: 0,
+    trailingArmed: false,
+    hoursOpen: 0,
+    priceStale: !quoteSeen,
+    lastPriceAt: Date.now(),
+    priceSource: 'user-verified-fill',
+    costBasisUsd: round2(grossUsd + feeUsd),
+    realizedPnlUsd: 0,
+    feesPaidUsd: feeUsd,
+    id: positionId,
+    fillSeq: 0,
+    origin: 'live-assisted',
+    externalTxRef: input.txRef,
+    liveExitTxRefs: [],
+  };
+  bookPositions[mint] = position;
+  const timeStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+  deskTrades.unshift({
+    time: timeStr,
+    mint,
+    symbol,
+    action: 'open',
+    usd: grossUsd,
+    pnl: 0,
+    reason: 'live_entry',
+  });
+  deskEvents.unshift(`${symbol}: LIVE ENTRY CONFIRMED — ${input.qty} tokens @ $${input.priceUsd} (tx ${input.txRef})`);
+
+  // Direct repository call (not the fire-and-forget queue): the caller needs
+  // the idempotency verdict. The ledger keys derive from the tx reference,
+  // so even a cross-restart replay resolves to applied:false.
+  const openResult = await getRepository().recordOpen({
+    positionId,
+    position: structuredClone(position),
+    orderId: randomUUID(),
+    orderIdempotencyKey: `live-entry-order:${input.txRef}`,
+    fillIdempotencyKey: `fill:live-entry:${input.txRef}`,
+    entryFill: {
+      qty: input.qty,
+      price: input.priceUsd,
+      fillPrice: input.priceUsd,
+      grossUsd,
+      feeUsd,
+      netUsd: round2(grossUsd + feeUsd),
+    },
+    ticketUsd: grossUsd,
+    verificationReportId: null,
+    configVersion: currentConfig.configVersion,
+    configHash: currentConfig.configHash,
+    snapshot: bookSnapshot(),
+    origin: 'live-assisted',
+    externalTxRef: input.txRef,
+  });
+  enqueuePersist((repo) =>
+    repo.recordRiskEvent({
+      kind: 'live_entry_confirmed',
+      mint,
+      detail: `User-confirmed live entry recorded: ${input.qty} ${symbol} @ $${input.priceUsd} (tx ${input.txRef})`,
+      data: { txRef: input.txRef, priceUsd: input.priceUsd, qty: input.qty, feeUsd, ledgerApplied: openResult.applied },
+    }),
+  );
+  await flushPersistence();
+  return {
+    success: true,
+    applied: openResult.applied,
+    message: openResult.applied
+      ? `Live entry recorded for ${symbol}: ${input.qty} tokens @ $${input.priceUsd} (tx ${input.txRef}). Provenance: user-confirmed verified fill — distinct from paper fills in the ledger.`
+      : `Entry fill ${input.txRef} already existed in the ledger; the position was restored without double-recording.`,
+    position,
+  };
+}
+
+export async function confirmLiveExit(input: ConfirmLiveBody): Promise<ConfirmLiveResult> {
+  await initTradingEngine();
+  if (!input.txRef || !input.txRef.trim()) {
+    return { success: false, message: 'txRef is required: a live-assisted exit is recorded only from an independently verified fill carrying its external transaction reference.' };
+  }
+  if (!(input.priceUsd > 0)) {
+    return { success: false, message: 'priceUsd must be a positive number describing the executed fill.' };
+  }
+  if (getDeskMode() !== 'live-assisted') {
+    return {
+      success: false,
+      message: `Live fill confirmations are accepted only in live-assisted mode (current mode: ${getDeskMode()}).`,
+    };
+  }
+  const p = bookPositions[input.mint];
+  if (!p) {
+    return { success: false, message: `No open position for ${input.mint} to apply an exit fill to.` };
+  }
+  if (p.origin !== 'live-assisted') {
+    return {
+      success: false,
+      message: `${p.symbol} is a paper position; verified live exit fills apply only to live-assisted positions.`,
+    };
+  }
+  ensureAccounting(p);
+  if ((p.liveExitTxRefs ?? []).includes(input.txRef)) {
+    return {
+      success: true,
+      applied: false,
+      message: `Exit fill ${input.txRef} was already recorded for ${p.symbol}; nothing was re-applied.`,
+      position: p,
+    };
+  }
+  const remaining = p.qty;
+  const qtySold = Math.min(input.qty ?? remaining, remaining);
+  if (!(qtySold > 0)) {
+    return { success: false, message: `Nothing left to sell in ${p.symbol}.` };
+  }
+  const gross = qtySold * input.priceUsd;
+  const fee = input.feeUsd ?? 0;
+  const net = gross - fee;
+  const isClose = qtySold >= remaining - 1e-12;
+  // Pro-rata cost-basis release; a closing fill releases the exact remainder
+  // so no rounding residue survives the position.
+  const costReleased = isClose ? (p.costBasisUsd ?? 0) : round2(((p.costBasisUsd ?? 0) / remaining) * qtySold);
+  const realized = round2(net - costReleased);
+  const fill: ExitFill = {
+    mint: input.mint,
+    symbol: p.symbol,
+    qty: qtySold,
+    price: input.priceUsd,
+    fillPrice: input.priceUsd,
+    grossUsd: round2(gross),
+    feeUsd: round2(fee),
+    netUsd: round2(net),
+    costReleasedUsd: costReleased,
+    realizedPnlUsd: realized,
+    fractionOfOriginal: p.qty0 > 0 ? qtySold / p.qty0 : 0,
+    reason: 'live_exit',
+    isClose,
+    slippageExceeded: false,
+  };
+  p.qty = isClose ? 0 : remaining - qtySold;
+  p.costBasisUsd = round2((p.costBasisUsd ?? 0) - costReleased);
+  p.realizedPnlUsd = round2((p.realizedPnlUsd ?? 0) + realized);
+  p.feesPaidUsd = round2((p.feesPaidUsd ?? 0) + fee);
+  p.liveExitTxRefs = [...(p.liveExitTxRefs ?? []), input.txRef];
+  deskTrades.unshift({
+    time: new Date().toISOString().replace('T', ' ').slice(0, 16),
+    mint: input.mint,
+    symbol: p.symbol,
+    action: isClose ? 'close' : 'partial',
+    usd: fill.netUsd,
+    pnl: realized,
+    reason: 'live_exit',
+  });
+  persistExitFill(input.mint, p, fill, 'manual');
+  deskEvents.unshift(
+    `${p.symbol}: LIVE EXIT CONFIRMED — sold ${qtySold} @ $${input.priceUsd} (tx ${input.txRef}), realized ${realized >= 0 ? '+' : ''}$${realized.toFixed(2)}`,
+  );
+  enqueuePersist((repo) =>
+    repo.recordRiskEvent({
+      kind: 'live_exit_confirmed',
+      mint: input.mint,
+      detail: `User-confirmed live exit recorded: ${qtySold} ${p.symbol} @ $${input.priceUsd} (tx ${input.txRef}), realized $${realized}`,
+      data: { txRef: input.txRef, priceUsd: input.priceUsd, qty: qtySold, feeUsd: round2(fee), realizedPnlUsd: realized, isClose },
+    }),
+  );
+  if (isClose) delete bookPositions[input.mint];
+  await flushPersistence();
+  return {
+    success: true,
+    applied: true,
+    message: `Live exit recorded for ${p.symbol}: sold ${qtySold} tokens @ $${input.priceUsd} (tx ${input.txRef}), realized P&L $${realized.toFixed(2)}${isClose ? ' — position closed' : ''}.`,
+    position: isClose ? undefined : p,
+  };
+}
+
 // Config management (Phase 4: versioned config — every update re-issues the
 // content hash, so decisions made under different parameters are always
 // distinguishable by configVersion + configHash).
@@ -1205,6 +1584,11 @@ export function getTradingStatus() {
 
   return {
     config: currentConfig,
+    // Phase 10: the desk's execution posture and auth posture are part of
+    // every status response — a client can always see which mode governs
+    // execution and whether the API is authenticated or intentionally open.
+    mode: describeMode(),
+    auth: defaultAuthStatus(),
     // Phase 7: persistence is never silent. In ephemeral mode this says so,
     // verbatim, on every status response.
     persistence: getPersistenceStatus(),

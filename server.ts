@@ -17,12 +17,24 @@ import {
   setDeskEmergencyStop,
   initTradingEngine,
   flushPersistence,
+  getTradingMode,
+  setTradingMode,
+  confirmLiveEntry,
+  confirmLiveExit,
+  recordAuthFailure,
   PRESET_SCENARIOS,
 } from './src/server/tradingEngine';
 import { runAndStoreBacktest, getStoredBacktest, listStoredBacktests } from './src/server/backtest/service';
 import { loadFixtureDataset, validateDataset, listFixtureDatasets } from './src/server/backtest/datasets';
 import { fetchDexscreenerQuotes } from './src/server/marketdata/dexscreener';
 import type { FinanceFeedItem } from './src/types/triunity';
+import { createAuthMiddleware } from './src/server/security/auth';
+import { createRateLimitMiddleware } from './src/server/security/ratelimit';
+import { validateConfigBody, validateConfirmLiveBody, validateModeBody } from './src/server/security/validate';
+import {
+  getJobsStatus, initJobs, jobExists, listJobRuns, pauseJob, resumeJob, triggerJob,
+} from './src/server/jobs/index';
+import { listAlerts } from './src/server/jobs/alerts';
 
 dotenv.config();
 
@@ -33,6 +45,19 @@ const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 app.use(express.json());
+
+// Phase 10: per-IP/token rate limiting across the API. The limiter is
+// in-memory and therefore PER-INSTANCE (single-process desk); see
+// src/server/security/ratelimit.ts.
+const { middleware: apiRateLimiter } = createRateLimitMiddleware();
+app.use('/api', apiRateLimiter);
+
+// Phase 10: token authentication — operator scope (mutations) and analyst
+// scope (analysis only). When no token is configured the API stays open for
+// local development and the status surface says so; when one IS configured
+// the guards fail closed (401 unauthenticated, 403 wrong scope) and every
+// rejection is audit-logged as a risk event.
+const auth = createAuthMiddleware({ recordFailure: (info) => recordAuthFailure(info) });
 
 // Initialize Google GenAI client if key exists
 let aiClient: GoogleGenAI | null = null;
@@ -193,7 +218,7 @@ app.get('/api/feeds', (req: Request, res: Response) => {
   res.json({ feeds: activeFeeds });
 });
 
-app.post('/api/feeds/update', (req: Request, res: Response) => {
+app.post('/api/feeds/update', auth.requireOperator, (req: Request, res: Response) => {
   const { type, item } = req.body;
   if (type === 'finance' && item) {
     activeFeeds.finance.unshift(item);
@@ -225,7 +250,7 @@ app.post('/api/feeds/update', (req: Request, res: Response) => {
   res.json({ success: true, feeds: activeFeeds });
 });
 
-app.get('/api/memory', (req: Request, res: Response) => {
+app.get('/api/memory', auth.requireAny, (req: Request, res: Response) => {
   res.json({
     l1Buffer,
     l2Summaries,
@@ -234,7 +259,7 @@ app.get('/api/memory', (req: Request, res: Response) => {
 });
 
 // ChatSorter Memory Search Simulation: POST /api/chatsorter/search
-app.post('/api/chatsorter/search', (req: Request, res: Response) => {
+app.post('/api/chatsorter/search', auth.requireAnalysis, (req: Request, res: Response) => {
   const { query, eulerPhase } = req.body;
   const qLower = (query || '').toLowerCase();
   
@@ -291,19 +316,31 @@ setInterval(async () => {
 }, 10000);
 
 // Trading Desk API Endpoints
-app.get('/api/trading/status', (req: Request, res: Response) => {
-  res.json(getTradingStatus());
+// Phase 10 route protection (active only when a token is configured):
+//   reads (status/config/report/presets/backtests/alerts) — any valid token
+//   analysis (check/scan/backtest/chat)                    — analyst or operator
+//   mutations (config/trades/watch/reset/stop/mode/jobs)   — operator only
+app.get('/api/trading/status', auth.requireAny, async (req: Request, res: Response) => {
+  // Phase 9: the scheduler state and recent alerts ride along with the desk
+  // status (additive fields).
+  const jobs = await getJobsStatus().catch(() => null);
+  res.json({ ...getTradingStatus(), jobs, alerts: listAlerts(10) });
 });
 
-app.get('/api/trading/config', (req: Request, res: Response) => {
+app.get('/api/trading/config', auth.requireAny, (req: Request, res: Response) => {
   res.json(getTradingConfig());
 });
 
-app.post('/api/trading/config', (req: Request, res: Response) => {
+app.post('/api/trading/config', auth.requireOperator, (req: Request, res: Response) => {
+  const validation = validateConfigBody(req.body);
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
   res.json(updateTradingConfig(req.body));
 });
 
-app.post('/api/trading/check', async (req: Request, res: Response) => {
+app.post('/api/trading/check', auth.requireAnalysis, async (req: Request, res: Response) => {
   try {
     const { mint, scenario } = req.body;
     if (!mint) {
@@ -317,7 +354,7 @@ app.post('/api/trading/check', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/trading/scan', async (req: Request, res: Response) => {
+app.post('/api/trading/scan', auth.requireAnalysis, async (req: Request, res: Response) => {
   try {
     const results = await runScan();
     res.json({ candidates: results });
@@ -326,7 +363,7 @@ app.post('/api/trading/scan', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/trading/positions/action', async (req: Request, res: Response) => {
+app.post('/api/trading/positions/action', auth.requireOperator, async (req: Request, res: Response) => {
   try {
     const { mint, action, value } = req.body;
     const result = executeTradeAction(mint, action, value);
@@ -339,7 +376,7 @@ app.post('/api/trading/positions/action', async (req: Request, res: Response) =>
   }
 });
 
-app.post('/api/trading/watch', async (req: Request, res: Response) => {
+app.post('/api/trading/watch', auth.requireOperator, async (req: Request, res: Response) => {
   try {
     const events = await runWatcherCycle();
     res.json({ events, status: getTradingStatus() });
@@ -348,11 +385,11 @@ app.post('/api/trading/watch', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/trading/report', (req: Request, res: Response) => {
-  res.json(generateEveningReport());
+app.get('/api/trading/report', auth.requireAny, (req: Request, res: Response) => {
+  res.json({ ...generateEveningReport(), alerts: listAlerts(10) });
 });
 
-app.post('/api/trading/reset', async (req: Request, res: Response) => {
+app.post('/api/trading/reset', auth.requireOperator, async (req: Request, res: Response) => {
   resetTradingDesk();
   await flushPersistence();
   res.json({ success: true, status: getTradingStatus() });
@@ -362,11 +399,11 @@ app.post('/api/trading/reset', async (req: Request, res: Response) => {
 // labeled fixture dataset. Runs are stored whole (config + fills + equity
 // curve + metrics) and addressable by run id. Inline datasets must declare
 // dataClass 'historical' | 'synthetic' — unlabeled data is rejected.
-app.get('/api/trading/backtest/fixtures', (req: Request, res: Response) => {
+app.get('/api/trading/backtest/fixtures', auth.requireAny, (req: Request, res: Response) => {
   res.json({ fixtures: listFixtureDatasets() });
 });
 
-app.post('/api/trading/backtest', async (req: Request, res: Response) => {
+app.post('/api/trading/backtest', auth.requireAnalysis, async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     const dataset = body.datasetName
@@ -386,7 +423,7 @@ app.post('/api/trading/backtest', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/trading/backtests', async (req: Request, res: Response) => {
+app.get('/api/trading/backtests', auth.requireAny, async (req: Request, res: Response) => {
   try {
     res.json({ runs: await listStoredBacktests() });
   } catch (err: any) {
@@ -394,7 +431,7 @@ app.get('/api/trading/backtests', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/trading/backtest/:runId', async (req: Request, res: Response) => {
+app.get('/api/trading/backtest/:runId', auth.requireAny, async (req: Request, res: Response) => {
   try {
     const run = await getStoredBacktest(req.params.runId);
     if (!run) {
@@ -409,7 +446,7 @@ app.get('/api/trading/backtest/:runId', async (req: Request, res: Response) => {
 
 // Phase 4 risk governor: global emergency stop. While engaged, ALL new
 // entries are blocked at the limits guard; exits continue normally.
-app.post('/api/trading/emergency-stop', (req: Request, res: Response) => {
+app.post('/api/trading/emergency-stop', auth.requireOperator, (req: Request, res: Response) => {
   const { active, reason } = req.body || {};
   if (typeof active !== 'boolean') {
     res.status(400).json({ error: 'Body must include { active: boolean, reason?: string }' });
@@ -419,8 +456,96 @@ app.post('/api/trading/emergency-stop', (req: Request, res: Response) => {
   res.json({ success: true, emergencyStop: state, status: getTradingStatus() });
 });
 
-app.get('/api/trading/presets', (req: Request, res: Response) => {
+app.get('/api/trading/presets', auth.requireAny, (req: Request, res: Response) => {
   res.json(PRESET_SCENARIOS);
+});
+
+// Phase 10: desk mode control (operator only). Transitions are audit-logged
+// as mode_transition risk events by the engine.
+app.post('/api/trading/mode', auth.requireOperator, async (req: Request, res: Response) => {
+  const validation = validateModeBody(req.body);
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
+  const { transition, status } = setTradingMode(validation.value.mode, 'api');
+  await flushPersistence();
+  res.json({ success: true, transition, mode: status });
+});
+
+app.get('/api/trading/mode', auth.requireAny, (req: Request, res: Response) => {
+  res.json(getTradingMode());
+});
+
+// Phase 10: live-assisted fill confirmation (operator only). The ONLY route
+// by which a real position enters or leaves the book: the user executed the
+// trade in their own wallet and supplies the verified fill (executed price,
+// quantity, external transaction reference). Business-rule rejections
+// (wrong mode, duplicate reference, position conflicts) return 200 with
+// success:false — the same style as position actions; malformed payloads
+// are 400.
+app.post('/api/trading/positions/confirm-live', auth.requireOperator, async (req: Request, res: Response) => {
+  const validation = validateConfirmLiveBody(req.body);
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
+  try {
+    const result = validation.value.side === 'buy'
+      ? await confirmLiveEntry(validation.value)
+      : await confirmLiveExit(validation.value);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Live fill confirmation failed' });
+  }
+});
+
+// Phase 9: alerts surface (persisted as risk_events; this is the live ring).
+app.get('/api/trading/alerts', auth.requireAny, (req: Request, res: Response) => {
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+  res.json({ alerts: listAlerts(limit) });
+});
+
+// Phase 9: job control (operator only). The scheduler runs only when
+// enabled — see jobsEnabledDecision for the default and its rationale.
+app.get('/api/trading/jobs', auth.requireOperator, async (req: Request, res: Response) => {
+  res.json(await getJobsStatus());
+});
+
+app.get('/api/trading/jobs/runs', auth.requireOperator, async (req: Request, res: Response) => {
+  const job = typeof req.query.job === 'string' ? req.query.job : undefined;
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+  res.json({ runs: await listJobRuns(job, limit) });
+});
+
+app.post('/api/trading/jobs/:name/run', auth.requireOperator, async (req: Request, res: Response) => {
+  const name = req.params.name;
+  if (!jobExists(name)) {
+    res.status(404).json({ error: `Unknown or disabled job: ${name}` });
+    return;
+  }
+  try {
+    const run = await triggerJob(name);
+    res.json({ success: true, run });
+  } catch (err: any) {
+    res.status(409).json({ error: err.message || 'Job trigger failed' });
+  }
+});
+
+app.post('/api/trading/jobs/:name/pause', auth.requireOperator, (req: Request, res: Response) => {
+  if (!pauseJob(req.params.name)) {
+    res.status(404).json({ error: `Unknown or disabled job: ${req.params.name}` });
+    return;
+  }
+  res.json({ success: true, paused: true, job: req.params.name });
+});
+
+app.post('/api/trading/jobs/:name/resume', auth.requireOperator, (req: Request, res: Response) => {
+  if (!resumeJob(req.params.name)) {
+    res.status(404).json({ error: `Unknown or disabled job: ${req.params.name}` });
+    return;
+  }
+  res.json({ success: true, paused: false, job: req.params.name });
 });
 
 // Helper to determine Euler Phase from text if in auto mode
@@ -464,7 +589,7 @@ function calculateEulerPhase(text: string, manualPhase?: number) {
 }
 
 // Main Triunity Chat Execution Endpoint
-app.post('/api/chat', async (req: Request, res: Response) => {
+app.post('/api/chat', auth.requireAnalysis, async (req: Request, res: Response) => {
   try {
     const { prompt, manualPhase, focalParams } = req.body;
     if (!prompt) {
@@ -827,6 +952,11 @@ async function startServer() {
   // configured) before serving traffic, so no request can observe — or
   // mutate — a pre-hydration book.
   await initTradingEngine();
+
+  // Phase 9: start the background job scheduler when enabled (default ON
+  // with a PostgreSQL ledger, OFF in ephemeral mode — durable scheduling
+  // needs the ledger; TRIUNITY_JOBS_ENABLED overrides).
+  await initJobs();
 
   const isProd = process.env.NODE_ENV === 'production';
 
