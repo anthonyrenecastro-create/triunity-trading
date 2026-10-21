@@ -7,7 +7,42 @@
 import { readFileSync, readdirSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import type { BacktestDataset, BacktestObservation, VerificationSnapshot } from './types';
+import type { BacktestDataset, BacktestObservation, SnapshotEvidence, VerificationSnapshot } from './types';
+
+function validateEvidence(raw: unknown, index: number): SnapshotEvidence | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`dataset.verifications[${index}].evidence must be an object when present`);
+  }
+  const e = raw as Record<string, unknown>;
+  const payload = (key: 'rug' | 'pool'): Record<string, unknown> | null | undefined => {
+    const v = e[key];
+    if (v === undefined) return undefined;
+    if (v === null) return null;
+    if (typeof v !== 'object' || Array.isArray(v)) {
+      throw new Error(`dataset.verifications[${index}].evidence.${key} must be an object or null`);
+    }
+    return v as Record<string, unknown>;
+  };
+  const issues = (key: 'rugIssues' | 'dexIssues'): string[] | undefined => {
+    const v = e[key];
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) {
+      throw new Error(`dataset.verifications[${index}].evidence.${key} must be an array of strings`);
+    }
+    return v as string[];
+  };
+  // Payloads are passed through verbatim (they are records of what the
+  // provider returned); the comparison layer normalizes field-by-field and
+  // treats anything missing or mistyped as "not reported", never as a
+  // favorable default.
+  return {
+    rug: payload('rug') as unknown as SnapshotEvidence['rug'],
+    pool: payload('pool') as unknown as SnapshotEvidence['pool'],
+    rugIssues: issues('rugIssues'),
+    dexIssues: issues('dexIssues'),
+  };
+}
 
 export function validateDataset(raw: unknown): BacktestDataset {
   if (typeof raw !== 'object' || raw === null) {
@@ -60,7 +95,12 @@ export function validateDataset(raw: unknown): BacktestDataset {
       ) {
         throw new Error(`dataset.verifications[${i}] must carry { mint, at, verdict: PASS|REJECTED|INELIGIBLE }`);
       }
-      return { mint: snap.mint, at: snap.at, verdict: snap.verdict };
+      return {
+        mint: snap.mint,
+        at: snap.at,
+        verdict: snap.verdict,
+        evidence: validateEvidence(snap.evidence, i),
+      };
     });
   }
   return { label: d.label, dataClass: d.dataClass, observations, verifications };

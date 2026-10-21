@@ -189,7 +189,7 @@ suite('PgBookRepository (integration)', () => {
     expect(second.alreadyApplied.length).toBeGreaterThanOrEqual(2);
     const pool = getPool(url!);
     const res = await pool.query('SELECT COUNT(*)::int AS n FROM schema_migrations');
-    expect(res.rows[0].n).toBe(3); // 001_initial + 002_backtest_runs + 003_jobs
+    expect(res.rows[0].n).toBe(4); // 001_initial + 002_backtest_runs + 003_jobs + 004_comparisons
   });
 
   it('records a check outcome + entry fill and hydrates an equivalent book', async () => {

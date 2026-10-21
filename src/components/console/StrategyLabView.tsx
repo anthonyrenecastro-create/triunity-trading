@@ -8,9 +8,11 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import {
   api,
+  type ComparisonReport,
   type ConfigSnapshotRecord,
   type StoredBacktestDetail,
   type StoredBacktestSummary,
+  type StoredComparisonSummary,
   type TradingStatusResponse,
 } from '../../lib/api';
 import type { BacktestMetrics } from '../../server/backtest/metrics';
@@ -158,6 +160,112 @@ function RunDetail({ run }: { run: StoredBacktestDetail }) {
   );
 }
 
+function ComparisonDetail({ report }: { report: ComparisonReport }) {
+  const rows: Array<{ label: string; pick: (v: ComparisonReport['variants'][number]) => string }> = [
+    { label: 'Entries', pick: (v) => String(v.sample.entries) },
+    { label: 'Closed positions (n)', pick: (v) => String(v.metrics.closedPositions) },
+    { label: 'Total fills', pick: (v) => String(v.metrics.totalFills) },
+    { label: 'Net realized P&L', pick: (v) => fmtSignedUsd(v.metrics.netRealizedPnlUsd) },
+    { label: 'Return on capital', pick: (v) => fmtPct(v.metrics.returnOnCapitalPct, 2) },
+    { label: 'Win rate', pick: (v) => (v.metrics.winRatePct === null ? '—' : `${v.metrics.winRatePct.toFixed(1)}%`) },
+    { label: 'Profit factor', pick: (v) => (v.metrics.profitFactor === null ? '—' : v.metrics.profitFactor.toFixed(2)) },
+    { label: 'Expectancy', pick: (v) => (v.metrics.expectancyUsd === null ? '—' : fmtSignedUsd(v.metrics.expectancyUsd)) },
+    { label: 'Max drawdown', pick: (v) => `${fmtUsd(v.metrics.maxDrawdownUsd)} (${v.metrics.maxDrawdownPct.toFixed(2)}%)` },
+    { label: 'Fees + slippage', pick: (v) => fmtUsd(v.metrics.totalFeesUsd + v.metrics.totalSlippageCostUsd) },
+  ];
+  const oosOf = (v: ComparisonReport['variants'][number]) => v.periods.find((p) => p.period === 'out_of_sample')?.metrics;
+  const hasPeriods = report.variants.some((v) => v.periods.length > 0);
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="font-semibold text-slate-100">{report.dataset.label}</span>
+        <DataClassBadge dataClass={report.dataset.dataClass} />
+        <span className="text-slate-400">
+          {report.dataset.observations} observations · {report.dataset.mints} mints · {report.dataset.snapshots} verification
+          snapshots · config v{report.config.tradingConfigVersion} #{report.config.tradingConfigHash} · capital{' '}
+          {fmtUsd(report.config.startingCapitalUsd)}
+        </span>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[640px]">
+          <thead>
+            <tr className="border-b border-slate-800">
+              <th className={thCls}>Overall</th>
+              {report.variants.map((v) => (
+                <th key={v.variant} className={thCls}>Variant {v.variant}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.label} className="border-b border-slate-800/50">
+                <td className={tdCls}>{row.label}</td>
+                {report.variants.map((v) => (
+                  <td key={v.variant} className={`${tdCls} font-mono`}>{row.pick(v)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {hasPeriods && (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[640px]">
+            <thead>
+              <tr className="border-b border-slate-800">
+                <th className={thCls}>Out-of-sample only</th>
+                {report.variants.map((v) => (
+                  <th key={v.variant} className={thCls}>Variant {v.variant}</th>
+                ))}
+              </tr>
+            </thead>
+          <tbody>
+              {[
+                { label: 'Closed (n)', pick: (m: ReturnType<typeof oosOf>) => (m ? String(m.closedPositions) : '—') },
+                { label: 'Net realized', pick: (m: ReturnType<typeof oosOf>) => (m ? fmtSignedUsd(m.netRealizedPnlUsd) : '—') },
+                { label: 'Expectancy', pick: (m: ReturnType<typeof oosOf>) => (m?.expectancyUsd == null ? '—' : fmtSignedUsd(m.expectancyUsd)) },
+                { label: 'Win rate', pick: (m: ReturnType<typeof oosOf>) => (m?.winRatePct == null ? '—' : `${m.winRatePct.toFixed(1)}%`) },
+              ].map((row) => (
+                <tr key={row.label} className="border-b border-slate-800/50">
+                  <td className={tdCls}>{row.label}</td>
+                  {report.variants.map((v) => (
+                    <td key={v.variant} className={`${tdCls} font-mono`}>{row.pick(oosOf(v))}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {report.decisionDiffs.some((d) => d.differing > 0) && (
+        <div>
+          <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wide mb-1.5">Decision-layer divergence</div>
+          <ul className="text-[11px] text-slate-400 space-y-1">
+            {report.decisionDiffs.filter((d) => d.differing > 0).map((d) => (
+              <li key={`${d.a}-${d.b}`}>
+                • {d.a} vs {d.b}: {d.differing} of {d.total} snapshot(s) decided differently
+                {d.examples[0]
+                  ? ` — e.g. ${d.examples[0].mint.slice(0, 12)}…: ${d.a}=${d.examples[0].aAction} [${d.examples[0].aReasonCode}] vs ${d.b}=${d.examples[0].bAction} [${d.examples[0].bReasonCode}]`
+                  : ''}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div>
+        <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wide mb-1.5">What the evidence supports</div>
+        <ul className="text-[11px] text-slate-300 space-y-1.5">
+          {report.narrative.map((line, i) => <li key={i}>• {line}</li>)}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 const COMPARE_ROWS: Array<{ label: string; pick: (m: BacktestMetrics) => string }> = [
   { label: 'Data class', pick: () => '' }, // replaced by run-level row below
   { label: 'Net realized P&L', pick: (m) => fmtSignedUsd(m.netRealizedPnlUsd) },
@@ -201,6 +309,50 @@ export function StrategyLabView({
   const [compareB, setCompareB] = useState('');
   const [compareDetails, setCompareDetails] = useState<Record<string, StoredBacktestDetail>>({});
 
+  const [cmpFixture, setCmpFixture] = useState('mixed-lifecycle');
+  const [cmpTrainEnd, setCmpTrainEnd] = useState('');
+  const [cmpOptimizeEnd, setCmpOptimizeEnd] = useState('');
+  const [cmpRunning, setCmpRunning] = useState(false);
+  const [cmpError, setCmpError] = useState<string | null>(null);
+  const [comparison, setComparison] = useState<ComparisonReport | null>(null);
+  const [pastComparisons, setPastComparisons] = useState<StoredComparisonSummary[]>([]);
+
+  const loadComparisons = useCallback(async () => {
+    try {
+      const r = await api.getComparisons();
+      setPastComparisons(r.comparisons);
+    } catch {
+      setPastComparisons([]);
+    }
+  }, []);
+
+  const runComparison = async () => {
+    setCmpRunning(true);
+    setCmpError(null);
+    try {
+      const body: Record<string, unknown> = { datasetName: cmpFixture };
+      if (cmpTrainEnd) body.trainEnd = new Date(cmpTrainEnd).getTime();
+      if (cmpOptimizeEnd) body.optimizeEnd = new Date(cmpOptimizeEnd).getTime();
+      const report = await api.runComparison(body);
+      setComparison(report);
+      notify({ kind: 'ok', text: `A/B/C/D comparison complete over "${report.dataset.label}" (${report.dataset.dataClass}).` });
+      await loadComparisons();
+      await loadRuns();
+    } catch (err: any) {
+      setCmpError(err?.message || 'comparison failed');
+    } finally {
+      setCmpRunning(false);
+    }
+  };
+
+  const openComparison = async (groupId: string) => {
+    try {
+      setComparison(await api.getComparison(groupId));
+    } catch (err: any) {
+      notify({ kind: 'err', text: `Failed to load comparison: ${err?.message || err}` });
+    }
+  };
+
   const loadSnapshots = useCallback(async () => {
     try {
       const r = await api.getConfigs(50);
@@ -224,11 +376,12 @@ export function StrategyLabView({
   useEffect(() => {
     loadSnapshots();
     loadRuns();
+    loadComparisons();
     api.getBacktestFixtures().then((r) => {
       setFixtures(r.fixtures);
       if (r.fixtures.length > 0) setFixture(r.fixtures[0]);
     }).catch(() => setFixtures([]));
-  }, [loadSnapshots, loadRuns]);
+  }, [loadSnapshots, loadRuns, loadComparisons]);
 
   const openRun = async (id: string) => {
     setSelectedId(id);
@@ -531,6 +684,83 @@ export function StrategyLabView({
             <RunDetail run={detail} />
           </div>
         )}
+      </Panel>
+
+      <Panel title="Strategy comparison — A/B/C/D decision-layer ablation (Phase 11)">
+        <div className="space-y-4">
+          <p className="text-[11px] text-slate-500">
+            Same dataset, capital, fees, slippage, exits and entry guards — only the decision layer differs. A:
+            verification PASS only, no AI stage. B: + fixture intelligence as-is. C: + Euler Governor evidence cap. D:
+            full as-built pipeline (real stages, final gate) with the same recorded fixture intelligence. The
+            intelligence used here is a deterministic fixture judge derived from the dataset's own recorded evidence —
+            never a live model — so every run is reproducible. This describes a replay over recorded data; it is not a
+            forecast.
+          </p>
+          <div className="flex flex-wrap items-end gap-2 text-xs">
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">Fixture dataset</label>
+              <select
+                value={cmpFixture}
+                onChange={(e) => setCmpFixture(e.target.value)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-2 text-slate-200 cursor-pointer"
+              >
+                {fixtures.map((f) => <option key={f} value={f}>{f}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">Train ends (optional)</label>
+              <input
+                type="datetime-local"
+                value={cmpTrainEnd}
+                onChange={(e) => setCmpTrainEnd(e.target.value)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-2 text-slate-200"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">Optimize ends (optional)</label>
+              <input
+                type="datetime-local"
+                value={cmpOptimizeEnd}
+                onChange={(e) => setCmpOptimizeEnd(e.target.value)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-2 text-slate-200"
+              />
+            </div>
+            <button
+              onClick={runComparison}
+              disabled={cmpRunning}
+              className="px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {cmpRunning ? 'Comparing…' : 'Run A/B/C/D comparison'}
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            Period attribution (train / optimize / out-of-sample) is per variant when both boundaries are set.
+            Deterministic rejections are identical for every variant by construction — a divergence there is a bug,
+            and the fixtures prove it.
+          </p>
+          {cmpError && <ErrorBox error={cmpError} />}
+          {comparison ? (
+            <ComparisonDetail report={comparison} />
+          ) : (
+            <EmptyState>No comparison yet. Run one over a fixture dataset to see what each decision layer adds — and what it does not.</EmptyState>
+          )}
+          {pastComparisons.length > 0 && (
+            <div>
+              <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wide mb-1.5">Past comparisons</div>
+              <ul className="text-[11px] text-slate-400 space-y-1">
+                {pastComparisons.map((c) => (
+                  <li key={c.id} className="flex items-center gap-2">
+                    <button onClick={() => openComparison(c.id)} className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2">
+                      {c.datasetLabel}
+                    </button>
+                    <DataClassBadge dataClass={c.dataClass} />
+                    <span>{fmtTime(c.createdAt)} · config v{c.config.tradingConfigVersion} #{c.config.tradingConfigHash}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
       </Panel>
 
       {runs.length > 1 && (

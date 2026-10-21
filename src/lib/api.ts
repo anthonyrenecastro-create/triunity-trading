@@ -158,11 +158,81 @@ export interface StoredBacktestSummary {
   tradingConfigHash: string | null;
   metrics: { overall: BacktestMetrics; periods: PeriodResult[] };
   notes: string[];
+  /** Phase 11: set when the run belongs to an A/B/C/D comparison group. */
+  variant?: string | null;
+  comparisonGroupId?: string | null;
 }
 
 export interface StoredBacktestDetail extends StoredBacktestSummary {
   fills: PaperFill[];
   equityCurve: Array<{ at: number; equityUsd: number }>;
+}
+
+// Phase 11 strategy comparison (A/B/C/D ablation over a matched dataset).
+export interface ComparisonVariantReport {
+  variant: 'A' | 'B' | 'C' | 'D';
+  description: string;
+  runId: string;
+  decisions: Array<{
+    mint: string;
+    at: number;
+    recordedVerdict: string;
+    rederivedVerdict: string | null;
+    action: 'BUY' | 'SKIP';
+    reasonCode: string;
+    reason: string;
+    providerConfidence: number | null;
+    effectiveConfidence: number | null;
+    evidenceSufficiency: number | null;
+  }>;
+  metrics: BacktestMetrics;
+  periods: PeriodResult[];
+  sample: { entries: number; closedPositions: number; totalFills: number };
+}
+
+export interface ComparisonReport {
+  groupId: string;
+  createdAt: string;
+  dataset: {
+    label: string;
+    dataClass: 'historical' | 'synthetic';
+    observations: number;
+    mints: number;
+    snapshots: number;
+    from: number;
+    to: number;
+  };
+  config: {
+    tradingConfigVersion: string;
+    tradingConfigHash: string;
+    startingCapitalUsd: number;
+    trainEnd: number | null;
+    optimizeEnd: number | null;
+  };
+  variants: ComparisonVariantReport[];
+  decisionDiffs: Array<{
+    a: string;
+    b: string;
+    differing: number;
+    total: number;
+    examples: Array<{
+      mint: string;
+      at: number;
+      aAction: string;
+      aReasonCode: string;
+      bAction: string;
+      bReasonCode: string;
+    }>;
+  }>;
+  narrative: string[];
+}
+
+export interface StoredComparisonSummary {
+  id: string;
+  createdAt: string;
+  datasetLabel: string;
+  dataClass: 'historical' | 'synthetic';
+  config: ComparisonReport['config'];
 }
 
 export interface ConfirmLivePayload {
@@ -247,4 +317,8 @@ export const api = {
   runBacktest: (body: Record<string, unknown>) => post<BacktestRunResult>('/api/trading/backtest', body),
   getBacktests: () => get<{ runs: StoredBacktestSummary[] }>('/api/trading/backtests'),
   getBacktest: (id: string) => get<StoredBacktestDetail>(`/api/trading/backtest/${id}`),
+
+  runComparison: (body: Record<string, unknown>) => post<ComparisonReport>('/api/trading/compare', body),
+  getComparisons: () => get<{ comparisons: StoredComparisonSummary[] }>('/api/trading/comparisons'),
+  getComparison: (groupId: string) => get<ComparisonReport>(`/api/trading/comparisons/${groupId}`),
 };

@@ -25,6 +25,8 @@ import {
   PRESET_SCENARIOS,
 } from './src/server/tradingEngine';
 import { runAndStoreBacktest, getStoredBacktest, listStoredBacktests } from './src/server/backtest/service';
+import { runComparison, getStoredComparison, listStoredComparisons } from './src/server/compare/service';
+import { assembleLedgerDataset } from './src/server/compare/ledgerDataset';
 import { loadFixtureDataset, validateDataset, listFixtureDatasets } from './src/server/backtest/datasets';
 import { fetchDexscreenerQuotes } from './src/server/marketdata/dexscreener';
 import type { FinanceFeedItem } from './src/types/triunity';
@@ -442,6 +444,73 @@ app.get('/api/trading/backtest/:runId', auth.requireAny, async (req: Request, re
     res.json(run);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to load backtest run' });
+  }
+});
+
+// Phase 11 strategy comparison: the A/B/C/D decision-layer ablation over
+// one matched dataset. All variants share the runner, paper engine, exit
+// rules and entry guards; only the decision layer differs. The dataset may
+// be a labeled fixture, an inline labeled dataset, or 'ledger-historical'
+// — assembled from the desk's own recorded observations + verification
+// reports, and refused (with the reasons) when the recorded data does not
+// meet the sufficiency gate. No variant can make the AI stage override a
+// deterministic rejection; that invariant is structural in the variants.
+app.post('/api/trading/compare', auth.requireAnalysis, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    let dataset;
+    if (body.datasetName === 'ledger-historical') {
+      const outcome = await assembleLedgerDataset(getRepository());
+      if (!outcome.dataset) {
+        res.status(400).json({
+          error: 'recorded ledger data is insufficient to assemble a historical dataset',
+          reasons: outcome.reasons,
+          stats: outcome.stats,
+        });
+        return;
+      }
+      dataset = outcome.dataset;
+    } else if (body.datasetName) {
+      dataset = loadFixtureDataset(String(body.datasetName));
+    } else {
+      dataset = validateDataset(body.dataset);
+    }
+    const variants = Array.isArray(body.variants)
+      ? body.variants.filter((v: unknown) => v === 'A' || v === 'B' || v === 'C' || v === 'D')
+      : undefined;
+    const report = await runComparison(dataset, {
+      startingCapitalUsd: typeof body.startingCapitalUsd === 'number' ? body.startingCapitalUsd : undefined,
+      from: typeof body.from === 'number' ? body.from : undefined,
+      to: typeof body.to === 'number' ? body.to : undefined,
+      trainEnd: typeof body.trainEnd === 'number' ? body.trainEnd : undefined,
+      optimizeEnd: typeof body.optimizeEnd === 'number' ? body.optimizeEnd : undefined,
+      tradingConfig: getTradingConfig(),
+      ...(variants && variants.length > 0 ? { variants } : {}),
+    });
+    res.json(report);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Comparison failed' });
+  }
+});
+
+app.get('/api/trading/comparisons', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    res.json({ comparisons: await listStoredComparisons() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list comparisons' });
+  }
+});
+
+app.get('/api/trading/comparisons/:groupId', auth.requireAny, async (req: Request, res: Response) => {
+  try {
+    const stored = await getStoredComparison(req.params.groupId);
+    if (!stored) {
+      res.status(404).json({ error: `comparison not found: ${req.params.groupId}` });
+      return;
+    }
+    res.json(stored.report);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load comparison' });
   }
 });
 

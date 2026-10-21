@@ -27,6 +27,24 @@ export interface VerificationSnapshot {
   mint: string;
   at: number;
   verdict: 'PASS' | 'REJECTED' | 'INELIGIBLE';
+  /** The recorded provider evidence the verdict was computed from (Phase 11).
+   *  Carrying the payloads — not just the verdict — is what lets the A/B/C/D
+   *  comparison re-derive the verdict and re-run the governor/bridge/judge
+   *  stages over exactly the evidence the desk saw. Absent evidence is NOT
+   *  defaulted: variants that need it score the token as unevaluable. */
+  evidence?: SnapshotEvidence;
+}
+
+/** Recorded provider payloads behind a verification snapshot. `rug`/`pool`
+ *  are the parsed provider payloads (same shapes the live desk consumes);
+ *  null means the provider returned nothing for that leg (the recorded
+ *  failure that produced an INELIGIBLE verdict). Issue lists are the
+ *  recorded payload-validation issues from the original fetch. */
+export interface SnapshotEvidence {
+  rug?: import('../marketdata/rugcheck').RugcheckTokenData | null;
+  pool?: import('../marketdata/dexscreener').DexPoolData | null;
+  rugIssues?: string[];
+  dexIssues?: string[];
 }
 
 export interface BacktestDataset {

@@ -166,6 +166,46 @@ export interface StoredBacktestRun {
   fills: unknown;
   equityCurve: unknown;
   notes: string[];
+  /** Phase 11: decision-layer variant ('A'|'B'|'C'|'D') when this run is
+   *  part of a strategy comparison; null for standalone backtests. */
+  variant?: string | null;
+  /** Phase 11: comparison group the run belongs to; null standalone. */
+  comparisonGroupId?: string | null;
+}
+
+/** Phase 11: a stored A/B/C/D comparison — the full report document
+ *  (dataset identity, per-variant decisions + metrics, decision diffs,
+ *  narrative) keyed by group id. */
+export interface StoredComparison {
+  id: string;
+  createdAt: string;
+  datasetLabel: string;
+  dataClass: 'historical' | 'synthetic';
+  config: unknown;
+  report: unknown;
+}
+
+/** Phase 11: raw ledger rows the recorded-historical dataset assembler
+ *  reads. Observations carry the parsed provider payload so a snapshot's
+ *  evidence can be rebuilt; reports carry the recorded verdict. */
+export interface DatasetSourceRows {
+  observations: Array<{
+    subject: string;
+    provider: string;
+    observedAtMs: number;
+    priceUsd: number | null;
+    liquidityUsd: number | null;
+    buys1h: number | null;
+    sells1h: number | null;
+    dataClass: string;
+    payload: unknown;
+  }>;
+  reports: Array<{
+    mint: string;
+    checkedAtMs: number;
+    verdict: 'PASS' | 'REJECTED' | 'INELIGIBLE';
+    synthetic: boolean;
+  }>;
 }
 
 // --- Phase 8 dashboard/audit read records ---------------------------------
@@ -285,6 +325,12 @@ export interface BookRepository {
   recordBacktestRun(run: StoredBacktestRun): Promise<void>;
   getBacktestRun(id: string): Promise<StoredBacktestRun | null>;
   listBacktestRuns(limit?: number): Promise<Array<Omit<StoredBacktestRun, 'fills' | 'equityCurve'>>>;
+  /** Phase 11: strategy-comparison group records. */
+  recordComparison(comparison: StoredComparison): Promise<void>;
+  getComparison(id: string): Promise<StoredComparison | null>;
+  listComparisons(limit?: number): Promise<Array<Omit<StoredComparison, 'report'>>>;
+  /** Phase 11: raw rows for the recorded-historical dataset assembler. */
+  listDatasetSourceRows(): Promise<DatasetSourceRows>;
   /** Phase 9: read back recent risk events (alerts live here as
    *  kind = 'alert:<kind>' rows alongside guard/stop events). */
   listRiskEvents(limit?: number, mint?: string): Promise<RiskEventRecord[]>;
@@ -656,13 +702,14 @@ export class PgBookRepository implements BookRepository {
   async recordBacktestRun(run: StoredBacktestRun): Promise<void> {
     await this.pool.query(
       `INSERT INTO backtest_runs
-         (id, dataset_label, data_class, config, trading_config_version, trading_config_hash, metrics, fills, equity_curve, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         (id, dataset_label, data_class, config, trading_config_version, trading_config_hash, metrics, fills, equity_curve, notes, variant, comparison_group_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        ON CONFLICT (id) DO NOTHING`,
       [
         run.id, run.datasetLabel, run.dataClass, JSON.stringify(run.config),
         run.tradingConfigVersion, run.tradingConfigHash, JSON.stringify(run.metrics),
         JSON.stringify(run.fills), JSON.stringify(run.equityCurve), JSON.stringify(run.notes),
+        run.variant ?? null, run.comparisonGroupId ?? null,
       ],
     );
   }
@@ -670,7 +717,7 @@ export class PgBookRepository implements BookRepository {
   async getBacktestRun(id: string): Promise<StoredBacktestRun | null> {
     const res = await this.pool.query(
       `SELECT id, dataset_label, data_class, config, trading_config_version, trading_config_hash,
-              metrics, fills, equity_curve, notes
+              metrics, fills, equity_curve, notes, variant, comparison_group_id
          FROM backtest_runs WHERE id = $1`,
       [id],
     );
@@ -687,12 +734,14 @@ export class PgBookRepository implements BookRepository {
       fills: r.fills,
       equityCurve: r.equity_curve,
       notes: r.notes ?? [],
+      variant: r.variant ?? null,
+      comparisonGroupId: r.comparison_group_id ?? null,
     };
   }
 
   async listBacktestRuns(limit = 20): Promise<Array<Omit<StoredBacktestRun, 'fills' | 'equityCurve'>>> {
     const res = await this.pool.query(
-      `SELECT id, dataset_label, data_class, config, trading_config_version, trading_config_hash, metrics, notes
+      `SELECT id, dataset_label, data_class, config, trading_config_version, trading_config_hash, metrics, notes, variant, comparison_group_id
          FROM backtest_runs ORDER BY created_at DESC LIMIT $1`,
       [limit],
     );
@@ -705,7 +754,85 @@ export class PgBookRepository implements BookRepository {
       tradingConfigHash: r.trading_config_hash,
       metrics: r.metrics,
       notes: r.notes ?? [],
+      variant: r.variant ?? null,
+      comparisonGroupId: r.comparison_group_id ?? null,
     }));
+  }
+
+  async recordComparison(comparison: StoredComparison): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO comparison_groups (id, created_at, dataset_label, data_class, config, report)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        comparison.id, comparison.createdAt, comparison.datasetLabel, comparison.dataClass,
+        JSON.stringify(comparison.config), JSON.stringify(comparison.report),
+      ],
+    );
+  }
+
+  async getComparison(id: string): Promise<StoredComparison | null> {
+    const res = await this.pool.query(
+      `SELECT id, created_at, dataset_label, data_class, config, report
+         FROM comparison_groups WHERE id = $1`,
+      [id],
+    );
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      createdAt: new Date(r.created_at).toISOString(),
+      datasetLabel: r.dataset_label,
+      dataClass: r.data_class,
+      config: r.config,
+      report: r.report,
+    };
+  }
+
+  async listComparisons(limit = 20): Promise<Array<Omit<StoredComparison, 'report'>>> {
+    const res = await this.pool.query(
+      `SELECT id, created_at, dataset_label, data_class, config
+         FROM comparison_groups ORDER BY created_at DESC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      createdAt: new Date(r.created_at).toISOString(),
+      datasetLabel: r.dataset_label,
+      dataClass: r.data_class,
+      config: r.config,
+    }));
+  }
+
+  async listDatasetSourceRows(): Promise<DatasetSourceRows> {
+    const obs = await this.pool.query(
+      `SELECT subject, provider, fetched_at_ms, price_usd, liquidity_usd, buys_1h, sells_1h, data_class, payload
+         FROM market_observations ORDER BY subject, fetched_at_ms`,
+    );
+    const reps = await this.pool.query(
+      `SELECT mint, checked_at, verdict, synthetic FROM verification_reports ORDER BY mint, checked_at`,
+    );
+    return {
+      observations: obs.rows.map((r) => ({
+        subject: r.subject,
+        provider: r.provider,
+        observedAtMs: Number(r.fetched_at_ms),
+        priceUsd: numOrNull(r.price_usd),
+        liquidityUsd: numOrNull(r.liquidity_usd),
+        buys1h: r.buys_1h === null || r.buys_1h === undefined ? null : Number(r.buys_1h),
+        sells1h: r.sells_1h === null || r.sells_1h === undefined ? null : Number(r.sells_1h),
+        dataClass: r.data_class,
+        payload: r.payload ?? null,
+      })),
+      reports: reps.rows
+        .filter((r) => r.verdict === 'PASS' || r.verdict === 'REJECTED' || r.verdict === 'INELIGIBLE')
+        .map((r) => ({
+          mint: r.mint,
+          checkedAtMs: new Date(r.checked_at).getTime(),
+          verdict: r.verdict as 'PASS' | 'REJECTED' | 'INELIGIBLE',
+          synthetic: r.synthetic === true,
+        })),
+    };
   }
 
   async listRiskEvents(limit = 50, mint?: string): Promise<RiskEventRecord[]> {
@@ -981,6 +1108,7 @@ export class PgBookRepository implements BookRepository {
 export class MemoryBookRepository implements BookRepository {
   readonly mode = 'ephemeral' as const;
   private readonly backtests = new Map<string, StoredBacktestRun>();
+  private readonly comparisons = new Map<string, StoredComparison>();
   // Phase 9/10: risk events and job runs are kept in-process so the alerts
   // and jobs surfaces work in ephemeral mode as well. Still NOT durable —
   // they vanish on restart, exactly like the rest of ephemeral state, and
@@ -1201,6 +1329,40 @@ export class MemoryBookRepository implements BookRepository {
       .slice(-limit)
       .reverse()
       .map(({ fills: _f, equityCurve: _e, ...rest }) => rest);
+  }
+
+  async recordComparison(comparison: StoredComparison): Promise<void> {
+    this.comparisons.set(comparison.id, comparison);
+  }
+  async getComparison(id: string): Promise<StoredComparison | null> {
+    return this.comparisons.get(id) ?? null;
+  }
+  async listComparisons(limit = 20): Promise<Array<Omit<StoredComparison, 'report'>>> {
+    return [...this.comparisons.values()]
+      .slice(-limit)
+      .reverse()
+      .map(({ report: _r, ...rest }) => rest);
+  }
+
+  async listDatasetSourceRows(): Promise<DatasetSourceRows> {
+    // The ephemeral sink retains only the latest observation per subject
+    // and no verification-verdict history, so it can never satisfy the
+    // assembler's sufficiency rules — return what exists and let the
+    // assembler say exactly that.
+    return {
+      observations: [...this.latestObservations.entries()].map(([subject, o]) => ({
+        subject,
+        provider: o.provider,
+        observedAtMs: new Date(o.observedAt).getTime(),
+        priceUsd: o.priceUsd,
+        liquidityUsd: o.liquidityUsd,
+        buys1h: null,
+        sells1h: null,
+        dataClass: 'live',
+        payload: null,
+      })),
+      reports: [],
+    };
   }
 
   async listRiskEvents(limit = 50, mint?: string): Promise<RiskEventRecord[]> {

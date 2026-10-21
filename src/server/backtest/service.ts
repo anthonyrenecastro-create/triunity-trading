@@ -12,7 +12,13 @@ import type { BacktestDataset, BacktestRunConfig, BacktestRunResult } from './ty
 
 export async function runAndStoreBacktest(
   dataset: BacktestDataset,
-  cfg: Omit<BacktestRunConfig, 'runId' | 'createdAt'> & { runId?: string; createdAt?: string },
+  cfg: Omit<BacktestRunConfig, 'runId' | 'createdAt'> & {
+    runId?: string;
+    createdAt?: string;
+    /** Phase 11: comparison identity stamped on the stored run. */
+    variant?: string;
+    comparisonGroupId?: string;
+  },
 ): Promise<BacktestRunResult> {
   const result = runBacktest(dataset, {
     ...cfg,
@@ -30,6 +36,8 @@ export async function runAndStoreBacktest(
     fills: result.fills,
     equityCurve: result.equityCurve,
     notes: result.notes,
+    variant: cfg.variant ?? null,
+    comparisonGroupId: cfg.comparisonGroupId ?? null,
   };
   const repo = getRepository();
   await repo.recordBacktestRun(stored);
